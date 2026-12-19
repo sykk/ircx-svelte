@@ -156,19 +156,20 @@ async fn two_clients_chat_and_history_is_searchable() {
     })
     .await;
 
-    // A long message is split to fit the line limit.
+    // A message longer than one IRC line still arrives whole: split to fit
+    // and joined again with draft/multiline (Ergo has it).
     let long = "word ".repeat(200);
     core.input(alice, &chan, &long).unwrap();
-    let mut pieces = 0;
-    while pieces < 2 {
-        wait_for(
-            &mut events,
-            "split message",
-            |e| matches!(e, CoreEvent::Line(l) if l.network == bob && l.text.starts_with("word")),
-        )
-        .await;
-        pieces += 1;
-    }
+    let got = wait_for(
+        &mut events,
+        "long message",
+        |e| matches!(e, CoreEvent::Line(l) if l.network == bob && l.text.starts_with("word")),
+    )
+    .await;
+    assert!(
+        matches!(got, CoreEvent::Line(l) if l.text == long),
+        "exactly as typed"
+    );
 
     // Private message opens a query buffer named after the sender.
     core.input(bob, SERVER_BUFFER, &format!("/msg alice{id} psst"))
@@ -1008,6 +1009,94 @@ async fn deleting_messages() {
             .unwrap()
             .is_empty()
     );
+    for n in [a, b] {
+        core.disconnect(n, None).unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs a local Ergo server (scripts/ergo.sh)"]
+async fn multiline_messages_arrive_whole() {
+    let id = unique();
+    let chan = format!("#ml-{id}");
+    let core = Core::in_memory();
+    let mut events = core.subscribe();
+
+    let a = connect(&core, &format!("mla{id}"), &[&chan], None).await;
+    wait_for(
+        &mut events,
+        "a joined",
+        |e| matches!(e, CoreEvent::Joined { network, .. } if *network == a),
+    )
+    .await;
+    let b = connect(&core, &format!("mlb{id}"), &[&chan], None).await;
+    wait_for(
+        &mut events,
+        "b joined",
+        |e| matches!(e, CoreEvent::Joined { network, .. } if *network == b),
+    )
+    .await;
+    let snap = core.snapshot().await.unwrap();
+    assert!(
+        snap.networks.iter().all(|n| n.multiline.is_some()),
+        "Ergo offers draft/multiline"
+    );
+
+    // Three lines (one blank) and a line longer than one IRC message.
+    let long: String = (0..200)
+        .map(|i| format!("word{i} "))
+        .collect::<String>()
+        .trim_end()
+        .to_owned();
+    assert!(long.len() > 512);
+    let text = format!("first line\n\nthird line\n{long}");
+    core.input(a, &chan, &text).unwrap();
+
+    let whole = |net: NetworkId| move |e: &CoreEvent| matches!(e, CoreEvent::Line(l) if l.network == net && l.text.starts_with("first line"));
+    let got = wait_all(
+        &mut events,
+        "the message on both sides",
+        &[&whole(a), &whole(b)],
+    )
+    .await;
+    for ev in &got {
+        let CoreEvent::Line(l) = ev else {
+            unreachable!()
+        };
+        assert_eq!(l.text, text, "arrives as one message, exactly");
+        assert!(l.msgid.is_some());
+    }
+
+    // Stored once, whole; nothing else arrived in pieces.
+    core.input(a, &chan, "after").unwrap();
+    wait_for(
+        &mut events,
+        "next message",
+        |e| matches!(e, CoreEvent::Line(l) if l.network == b && l.text == "after"),
+    )
+    .await;
+    let backlog = core.backlog(b, &chan, None, 50).await.unwrap();
+    let chat: Vec<_> = backlog
+        .iter()
+        .filter(|m| m.kind == "message")
+        .map(|m| m.text.as_str())
+        .collect();
+    assert_eq!(chat, [text.as_str(), "after"]);
+
+    // A reply that spans lines keeps its link.
+    let parent = got.iter().find_map(|e| match e {
+        CoreEvent::Line(l) if l.network == b => l.msgid.clone(),
+        _ => None,
+    });
+    core.input_reply(b, &chan, "two\nlines", parent.as_deref())
+        .unwrap();
+    let reply = wait_for(
+        &mut events,
+        "multiline reply",
+        |e| matches!(e, CoreEvent::Line(l) if l.network == a && l.text == "two\nlines"),
+    )
+    .await;
+    assert!(matches!(reply, CoreEvent::Line(l) if l.reply_to == parent));
     for n in [a, b] {
         core.disconnect(n, None).unwrap();
     }

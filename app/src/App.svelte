@@ -136,7 +136,11 @@
     const text = input;
     if (!text.trim() || !app.current || !buf) return;
     const lines = text.split('\n').filter((l) => l.trim()).length;
-    if (lines > 3 && confirmLines !== lines && !text.startsWith('/')) {
+    // With multiline support the lines go as one message: nothing to confirm
+    // (unless it's over the server's limits and would be split after all).
+    const limits = net?.multiline;
+    const oneMessage = limits && text.split('\n').length <= limits.maxLines && new TextEncoder().encode(text).length <= limits.maxBytes;
+    if (lines > 3 && !oneMessage && confirmLines !== lines && !text.startsWith('/')) {
       confirmLines = lines;
       return;
     }

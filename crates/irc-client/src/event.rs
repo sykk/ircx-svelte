@@ -13,6 +13,10 @@ pub enum Event {
     CapsEnabled(Vec<String>),
     /// Capabilities that were removed or disabled.
     CapsDisabled(Vec<String>),
+    /// The values the server gave newly enabled capabilities, such as
+    /// `("draft/multiline", "max-bytes=4096,max-lines=100")`. Sent just
+    /// before the matching `CapsEnabled`.
+    CapValues(Vec<(String, String)>),
     SaslSucceeded {
         account: Option<String>,
         /// The mechanism that worked, e.g. `SCRAM-SHA-256`.

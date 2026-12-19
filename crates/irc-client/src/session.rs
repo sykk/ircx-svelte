@@ -419,6 +419,13 @@ impl Session {
                     self.enabled.remove(c);
                 }
                 let sasl_acked = on.iter().any(|c| c == "sasl");
+                let values: Vec<(String, String)> = on
+                    .iter()
+                    .filter_map(|c| Some((c.clone(), self.available.get(c)?.clone()?)))
+                    .collect();
+                if !values.is_empty() {
+                    self.emit(Event::CapValues(values));
+                }
                 if !on.is_empty() {
                     self.emit(Event::CapsEnabled(on));
                 }
@@ -589,7 +596,11 @@ impl Session {
         if self.enabled.contains("echo-message") {
             return;
         }
-        if matches!(msg.command.as_str(), "PRIVMSG" | "NOTICE" | "TAGMSG") {
+        // BATCH too, so our own multiline messages come back whole.
+        if matches!(
+            msg.command.as_str(),
+            "PRIVMSG" | "NOTICE" | "TAGMSG" | "BATCH"
+        ) {
             let mut echo = msg.clone();
             echo.source = Some(Source {
                 name: self.nick.clone(),

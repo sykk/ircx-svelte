@@ -91,6 +91,9 @@ pub enum CoreEvent {
         typing: bool,
         /// Messages can be deleted (`draft/message-redaction`).
         redaction: bool,
+        /// Several lines can go as one message (`draft/multiline`), within
+        /// these limits.
+        multiline: Option<MultilineLimits>,
     },
     /// A message was deleted (by its sender, or a channel operator).
     Redacted {
@@ -179,6 +182,37 @@ impl User {
             away: false,
             account: None,
         }
+    }
+}
+
+/// The server's limits for one multiline message (`draft/multiline`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MultilineLimits {
+    /// Total bytes of text, line breaks included.
+    pub max_bytes: usize,
+    /// How many IRC messages one batch may hold.
+    pub max_lines: usize,
+}
+
+impl MultilineLimits {
+    /// Parses a cap value like `max-bytes=4096,max-lines=100`. `max-bytes`
+    /// is required; without `max-lines`, the line count is bounded by bytes.
+    pub fn parse(value: &str) -> Option<Self> {
+        let mut max_bytes = None;
+        let mut max_lines = None;
+        for item in value.split(',') {
+            match item.split_once('=') {
+                Some(("max-bytes", v)) => max_bytes = v.parse().ok(),
+                Some(("max-lines", v)) => max_lines = v.parse().ok(),
+                _ => {}
+            }
+        }
+        let max_bytes = max_bytes.filter(|b| *b > 0)?;
+        Some(Self {
+            max_bytes,
+            max_lines: max_lines.filter(|l| *l > 0).unwrap_or(max_bytes),
+        })
     }
 }
 

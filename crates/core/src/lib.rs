@@ -13,12 +13,15 @@ pub mod settings;
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub use chat_store::{BufferInfo, StoredMessage};
 use chat_store::{NewMessage, NewReaction, Store, StoreError};
-pub use events::{CoreEvent, Line, LineKind, NetworkId, SERVER_BUFFER, Status, TypingState, User};
+pub use events::{
+    CoreEvent, Line, LineKind, MultilineLimits, NetworkId, SERVER_BUFFER, Status, TypingState, User,
+};
 use irc_client::proto::casemap::CaseMapping;
 use irc_client::proto::{Message, format, split};
 use irc_client::{Client, Config, Event, Sasl};
@@ -63,6 +66,43 @@ const MAX_BACKOFF: Duration = Duration::from_secs(60);
 /// they don't depend on a server's CASEMAPPING being known yet.
 const STORE_CASEMAP: CaseMapping = CaseMapping::Rfc1459;
 
+/// Batch reference tags we send; unique per process is unique per connection.
+static BATCH_REF: AtomicU64 = AtomicU64::new(1);
+
+/// Splits text into the messages of one multiline batch: each line, and
+/// long lines in `budget`-sized pieces (continuations marked to join without
+/// a line break). Blank lines at the ends are dropped, blank lines inside
+/// kept. `None` if it fits in one ordinary message, or exceeds the limits.
+fn multiline_pieces(
+    text: &str,
+    budget: usize,
+    limits: MultilineLimits,
+) -> Option<Vec<(String, bool)>> {
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.iter().position(|l| !l.trim().is_empty())?;
+    let end = lines.iter().rposition(|l| !l.trim().is_empty())?;
+    let mut pieces = Vec::new();
+    for line in &lines[start..=end] {
+        if line.is_empty() {
+            pieces.push((String::new(), false));
+            continue;
+        }
+        for (i, piece) in split::split_text_exact(line, budget)
+            .into_iter()
+            .enumerate()
+        {
+            pieces.push((piece, i > 0));
+        }
+    }
+    let bytes: usize = pieces
+        .iter()
+        .enumerate()
+        .map(|(i, (p, concat))| p.len() + usize::from(i > 0 && !concat))
+        .sum();
+    (pieces.len() > 1 && pieces.len() <= limits.max_lines && bytes <= limits.max_bytes)
+        .then_some(pieces)
+}
+
 /// Removes IRC formatting codes (for plain-text frontends).
 pub fn strip_formatting(text: &str) -> String {
     format::strip(text)
@@ -102,6 +142,8 @@ pub struct NetworkSnapshot {
     pub typing: bool,
     /// Messages can be deleted (`draft/message-redaction`).
     pub redaction: bool,
+    /// Several lines go as one message (`draft/multiline`), within these limits.
+    pub multiline: Option<MultilineLimits>,
 }
 
 struct Net {
@@ -119,6 +161,7 @@ struct Net {
     reactions: bool,
     typing: bool,
     redaction: bool,
+    multiline: Option<MultilineLimits>,
     client: Option<Client>,
     /// Set while a connection task runs; cancelling stops reconnects.
     cancel: Option<CancellationToken>,
@@ -313,20 +356,31 @@ impl Core {
         let mut networks = Vec::new();
         for id in ids {
             let info = self.info(id).await?;
-            let (status, nick, server_name, joined, online, replies, reactions, typing, redaction) =
-                self.with_net(id, |n| {
-                    (
-                        n.status.clone(),
-                        n.nick.clone(),
-                        n.server_name.clone(),
-                        n.joined.clone(),
-                        n.online.clone(),
-                        n.replies,
-                        n.reactions,
-                        n.typing,
-                        n.redaction,
-                    )
-                })?;
+            let (
+                status,
+                nick,
+                server_name,
+                joined,
+                online,
+                replies,
+                reactions,
+                typing,
+                redaction,
+                multiline,
+            ) = self.with_net(id, |n| {
+                (
+                    n.status.clone(),
+                    n.nick.clone(),
+                    n.server_name.clone(),
+                    n.joined.clone(),
+                    n.online.clone(),
+                    n.replies,
+                    n.reactions,
+                    n.typing,
+                    n.redaction,
+                    n.multiline,
+                )
+            })?;
             networks.push(NetworkSnapshot {
                 info,
                 status,
@@ -338,6 +392,7 @@ impl Core {
                 reactions,
                 typing,
                 redaction,
+                multiline,
             });
         }
         let store = self.inner.store.clone();
@@ -616,6 +671,7 @@ impl Core {
                         n.reactions = false;
                         n.typing = false;
                         n.redaction = false;
+                        n.multiline = None;
                     });
                 }
                 Err(irc_client::Error::UntrustedCert {
@@ -765,8 +821,10 @@ impl Core {
                 reactions,
                 typing,
                 redaction,
+                multiline,
                 ..
             } => {
+                n.multiline = *multiline;
                 n.replies = *replies;
                 n.reactions = *reactions;
                 n.typing = *typing;
@@ -944,11 +1002,12 @@ impl Core {
             }
             _ => {}
         }
-        let (client, nick, replies) = self.with_net(id, |n| {
+        let (client, nick, replies, multiline) = self.with_net(id, |n| {
             (
                 n.client.clone(),
                 n.nick.clone().unwrap_or_else(|| n.settings.nick.clone()),
                 n.replies,
+                n.multiline,
             )
         })?;
         // Without reply support the message still goes out, just unlinked.
@@ -971,6 +1030,36 @@ impl Core {
          -> Result<()> {
             let budget = split::text_budget(command, &nick, target)
                 .saturating_sub(wrap.0.len() + wrap.1.len());
+            // Plain text that needs more than one IRC message goes as one
+            // multiline message when the server allows it (not /me: an
+            // ACTION can't span lines).
+            if wrap == ("", "")
+                && let Some(limits) = multiline
+                && let Some(pieces) = multiline_pieces(text, budget, limits)
+            {
+                let batch = format!("ircx{}", BATCH_REF.fetch_add(1, Ordering::Relaxed));
+                let mut open = Message::new(
+                    "BATCH",
+                    [
+                        format!("+{batch}"),
+                        "draft/multiline".into(),
+                        target.to_owned(),
+                    ],
+                );
+                if let Some(parent) = reply_to {
+                    open = open.with_tag("+draft/reply", Some(parent.to_owned()));
+                }
+                send(open)?;
+                for (piece, concat) in pieces {
+                    let mut m = Message::new(command, [target.to_owned(), piece])
+                        .with_tag("batch", Some(batch.clone()));
+                    if concat {
+                        m = m.with_tag("draft/multiline-concat", None);
+                    }
+                    send(m)?;
+                }
+                return send(Message::new("BATCH", [format!("-{batch}")]));
+            }
             for line in text.lines().filter(|l| !l.is_empty()) {
                 for piece in split::split_text(line, budget) {
                     let mut m = Message::new(
@@ -1261,6 +1350,7 @@ impl Net {
             reactions: false,
             typing: false,
             redaction: false,
+            multiline: None,
             client: None,
             cancel: None,
         }
@@ -1329,6 +1419,53 @@ fn backoff(attempt: u32) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multiline_pieces_split_lines_and_long_lines() {
+        let limits = MultilineLimits {
+            max_bytes: 100,
+            max_lines: 5,
+        };
+        assert_eq!(
+            multiline_pieces("just one line", 50, limits),
+            None,
+            "one message is enough"
+        );
+        assert_eq!(
+            multiline_pieces("\n\nhello\n\nworld\n\n", 50, limits).unwrap(),
+            [
+                ("hello".into(), false),
+                (String::new(), false),
+                ("world".into(), false)
+            ],
+            "blank lines kept inside, dropped at the ends"
+        );
+        let long = multiline_pieces("aaaa bbbb cccc", 9, limits).unwrap();
+        assert_eq!(
+            long.iter().filter(|(_, c)| *c).count(),
+            long.len() - 1,
+            "continuations join"
+        );
+        assert_eq!(
+            long.iter().map(|(p, _)| p.as_str()).collect::<String>(),
+            "aaaa bbbb cccc"
+        );
+        assert_eq!(
+            multiline_pieces("1\n2\n3\n4\n5\n6", 50, limits),
+            None,
+            "too many lines"
+        );
+        assert_eq!(
+            multiline_pieces(&"x\n".repeat(3).repeat(20), 50, limits),
+            None,
+            "too many bytes"
+        );
+        assert_eq!(
+            multiline_pieces("\n \n", 50, limits),
+            None,
+            "nothing to send"
+        );
+    }
 
     #[test]
     fn backoff_grows_and_caps() {
