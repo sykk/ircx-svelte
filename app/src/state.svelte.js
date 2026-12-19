@@ -63,6 +63,7 @@ function ensureNetwork(info) {
       replies: false,
       reactions: false,
       typing: false,
+      redaction: false,
     };
     ensureBuffer(info.id, SERVER_BUFFER);
   } else {
@@ -282,6 +283,7 @@ export function applyEvent(ev) {
         n.replies = false;
         n.reactions = false;
         n.typing = false;
+        n.redaction = false;
         for (const b of Object.values(n.buffers)) {
           b.typing = {};
           b.joined = false;
@@ -296,8 +298,23 @@ export function applyEvent(ev) {
       n.replies = ev.replies;
       n.reactions = ev.reactions;
       n.typing = ev.typing;
+      n.redaction = ev.redaction;
       break;
     }
+    case 'redacted': {
+      const b = ensureBuffer(ev.network, ev.buffer);
+      const line = b?.lines.findLast((l) => l.msgid === ev.msgid);
+      if (line) {
+        line.redacted = true;
+        line.text = '';
+        line.reactions = [];
+        line.redactedBy = ev.by;
+      }
+      break;
+    }
+    case 'redactFailed':
+      localLine(ev.network, ev.buffer, `Couldn't delete that message: ${ev.reason}`);
+      break;
     case 'typing': {
       const b = ensureBuffer(ev.network, ev.buffer);
       if (b) setTyping(ev.network, b, ev.nick, ev.state);
@@ -426,6 +443,7 @@ export async function init() {
       n.replies = net.replies ?? false;
       n.reactions = net.reactions ?? false;
       n.typing = net.typing ?? false;
+      n.redaction = net.redaction ?? false;
       for (const ch of net.joined) ensureBuffer(n.id, ch).joined = true;
     }
     for (const info of snap.buffers) {

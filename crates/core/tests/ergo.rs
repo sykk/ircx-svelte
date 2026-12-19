@@ -921,3 +921,94 @@ async fn typing_notifications() {
         core.disconnect(n, None).unwrap();
     }
 }
+
+#[tokio::test]
+#[ignore = "needs a local Ergo server with message deletion on (scripts/ergo.sh)"]
+async fn deleting_messages() {
+    let id = unique();
+    let chan = format!("#del-{id}");
+    let core = Core::in_memory();
+    let mut events = core.subscribe();
+
+    // a creates the channel (and operates it); b is a regular member.
+    let a = connect(&core, &format!("dla{id}"), &[&chan], None).await;
+    wait_for(
+        &mut events,
+        "a joined",
+        |e| matches!(e, CoreEvent::Joined { network, .. } if *network == a),
+    )
+    .await;
+    let b = connect(&core, &format!("dlb{id}"), &[&chan], None).await;
+    wait_for(
+        &mut events,
+        "b joined",
+        |e| matches!(e, CoreEvent::Joined { network, .. } if *network == b),
+    )
+    .await;
+    assert!(
+        core.snapshot()
+            .await
+            .unwrap()
+            .networks
+            .iter()
+            .all(|n| n.redaction),
+        "Ergo must allow deletion: run scripts/ergo.sh"
+    );
+
+    core.input(a, &chan, "the secret word is marmalade")
+        .unwrap();
+    let msgid = match wait_for(
+        &mut events,
+        "b sees it",
+        |e| matches!(e, CoreEvent::Line(l) if l.network == b && l.text.contains("marmalade")),
+    )
+    .await
+    {
+        CoreEvent::Line(l) => l.msgid.unwrap(),
+        _ => unreachable!(),
+    };
+
+    // b can't delete a's message.
+    core.redact(b, &chan, &msgid, None).unwrap();
+    let refused = wait_for(
+        &mut events,
+        "refusal",
+        |e| matches!(e, CoreEvent::RedactFailed { network, .. } if *network == b),
+    )
+    .await;
+    assert!(
+        matches!(refused, CoreEvent::RedactFailed { msgid: m, buffer, .. } if m == msgid && buffer.eq_ignore_ascii_case(&chan))
+    );
+
+    // a can: both sides hear it, and it's gone from b's store and search.
+    core.redact(a, &chan, &msgid, Some("oops")).unwrap();
+    let deleted = |net: NetworkId| {
+        let msgid = msgid.clone();
+        move |e: &CoreEvent| matches!(e, CoreEvent::Redacted { network, msgid: m, .. } if *network == net && *m == msgid)
+    };
+    let got = wait_all(
+        &mut events,
+        "deletion on both sides",
+        &[&deleted(a), &deleted(b)],
+    )
+    .await;
+    assert!(
+        matches!(&got[1], CoreEvent::Redacted { by, reason, .. } if by.starts_with("dla") && reason.as_deref() == Some("oops"))
+    );
+
+    let backlog = core.backlog(b, &chan, None, 50).await.unwrap();
+    let gone = backlog
+        .iter()
+        .find(|m| m.msgid.as_deref() == Some(msgid.as_str()))
+        .unwrap();
+    assert!(gone.redacted && gone.text.is_empty());
+    assert!(
+        core.search("marmalade", None, None, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    for n in [a, b] {
+        core.disconnect(n, None).unwrap();
+    }
+}

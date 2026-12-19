@@ -15,7 +15,9 @@ on one client marks it read on your others (IRCv3 `draft/read-marker`). Replies 
 hover a message to reply to it (shown with a quote of what it answers) or react with an emoji;
 click a reaction to add or take back yours (IRCv3 `+draft/reply`, `+draft/react`). Typing indicators:
 "alice is typing…" above the input, and others see yours unless you turn it off in Settings
-(IRCv3 `+typing`).
+(IRCv3 `+typing`). Deleting messages: your own, or anyone's in a channel you
+operate; the text is gone from the screen, the local store and search (IRCv3
+`draft/message-redaction`).
 Tested against [Ergo](https://github.com/ergochat/ergo).
 
 ## Layout
@@ -43,6 +45,9 @@ Local IRC server (Docker):
 ```bash
 scripts/ergo.sh
 ```
+
+It turns on message deletion, which Ergo leaves off by default; run it again after updating
+to pick up new settings (accounts and history are kept in the `ircx-ergo-data` volume).
 
 Terminal client (no GUI needed):
 
@@ -87,7 +92,7 @@ openssl req -x509 -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 
 
 ## What's next
 
-Phase 2, next: redaction, multiline, soju; older
+Phase 2, next: multiline, soju; older
 server history when scrolling past what's stored locally.
 Also from ircx-old: per-conversation notification levels, away after idle, Appearance
 settings (themes).

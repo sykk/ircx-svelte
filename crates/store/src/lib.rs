@@ -79,6 +79,8 @@ pub struct StoredMessage {
     pub highlight: bool,
     pub msgid: Option<String>,
     pub reply_to: Option<String>,
+    /// Deleted: the text is gone.
+    pub redacted: bool,
     /// Reactions to this message, oldest first.
     pub reactions: Vec<Reaction>,
 }
@@ -100,6 +102,8 @@ pub struct BufferInfo {
 enum Write {
     Message(NewMessage),
     Reaction(NewReaction),
+    /// A message was deleted: (network, msgid).
+    Redact(i64, String),
     Flush(mpsc::Sender<()>),
 }
 
@@ -109,7 +113,7 @@ pub struct Store {
     writer: mpsc::Sender<Write>,
 }
 
-const SCHEMA_VERSION: i32 = 5;
+const SCHEMA_VERSION: i32 = 6;
 /// How long the writer waits to gather more messages into one transaction.
 const BATCH_WINDOW: Duration = Duration::from_millis(200);
 const BATCH_MAX: usize = 500;
@@ -306,6 +310,15 @@ impl Store {
             .map_err(|_| StoreError::WriterGone)
     }
 
+    /// Forgets a deleted message's text (it leaves search too) and its
+    /// reactions. The row stays, marked redacted, so the conversation
+    /// still shows where it was. Written in order with messages.
+    pub fn redact(&self, network: i64, msgid: &str) -> Result<()> {
+        self.writer
+            .send(Write::Redact(network, msgid.to_owned()))
+            .map_err(|_| StoreError::WriterGone)
+    }
+
     /// Waits until every queued message is written.
     pub fn flush(&self) -> Result<()> {
         let (tx, rx) = mpsc::channel();
@@ -327,7 +340,7 @@ impl Store {
         self.flush()?;
         let mut rows = self.read(|c| {
             let mut stmt = c.prepare(
-                "SELECT m.id, m.network, b.name, m.time, m.kind, m.nick, m.text, m.own, m.highlight, m.msgid, m.reply_to
+                "SELECT m.id, m.network, b.name, m.time, m.kind, m.nick, m.text, m.own, m.highlight, m.msgid, m.reply_to, m.redacted
                  FROM messages m JOIN buffers b ON b.network = m.network AND b.key = m.buffer
                  WHERE m.network = ?1 AND m.buffer = ?2 AND m.time < ?3
                  ORDER BY m.time DESC, m.id DESC LIMIT ?4",
@@ -372,7 +385,7 @@ impl Store {
         self.flush()?;
         self.read(|c| {
             let mut stmt = c.prepare(
-                "SELECT m.id, m.network, b.name, m.time, m.kind, m.nick, m.text, m.own, m.highlight, m.msgid, m.reply_to
+                "SELECT m.id, m.network, b.name, m.time, m.kind, m.nick, m.text, m.own, m.highlight, m.msgid, m.reply_to, m.redacted
                  FROM messages_fts f
                  JOIN messages m ON m.id = f.rowid
                  JOIN buffers b ON b.network = m.network AND b.key = m.buffer
@@ -435,6 +448,7 @@ fn row_to_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredMessage> {
         highlight: r.get(8)?,
         msgid: r.get(9)?,
         reply_to: r.get(10)?,
+        redacted: r.get(11)?,
         reactions: Vec::new(),
     })
 }
@@ -559,7 +573,15 @@ fn migrate(conn: &Connection) -> Result<()> {
             COMMIT;",
         )?;
     }
-    debug_assert_eq!(SCHEMA_VERSION, 5, "add a migration step above");
+    if version < 6 {
+        conn.execute_batch(
+            "BEGIN;
+            ALTER TABLE messages ADD COLUMN redacted INTEGER NOT NULL DEFAULT 0;
+            PRAGMA user_version = 6;
+            COMMIT;",
+        )?;
+    }
+    debug_assert_eq!(SCHEMA_VERSION, 6, "add a migration step above");
     Ok(())
 }
 
@@ -617,6 +639,19 @@ fn write_batch(conn: &mut Connection, batch: &[Write]) -> rusqlite::Result<()> {
         let mut react = tx.prepare_cached(
             "INSERT OR IGNORE INTO reactions (network, msgid, nick, emoji, time) VALUES (?1, ?2, ?3, ?4, ?5)",
         )?;
+        // Blanking `plain` needs the old text out of the search index first
+        // (an external-content FTS table): delete it there, then update.
+        let mut unindex = tx.prepare_cached(
+            "INSERT INTO messages_fts (messages_fts, rowid, plain, nick)
+             SELECT 'delete', id, plain, nick FROM messages
+             WHERE network = ?1 AND msgid = ?2 AND redacted = 0",
+        )?;
+        let mut blank = tx.prepare_cached(
+            "UPDATE messages SET text = '', plain = '', redacted = 1
+             WHERE network = ?1 AND msgid = ?2 AND redacted = 0",
+        )?;
+        let mut drop_reactions =
+            tx.prepare_cached("DELETE FROM reactions WHERE network = ?1 AND msgid = ?2")?;
         let mut unreact = tx.prepare_cached(
             "DELETE FROM reactions WHERE network = ?1 AND msgid = ?2 AND nick = ?3 AND emoji = ?4",
         )?;
@@ -632,6 +667,12 @@ fn write_batch(conn: &mut Connection, batch: &[Write]) -> rusqlite::Result<()> {
                     if let Err(e) = result {
                         tracing::debug!(error = %e, "skipping reaction for unknown network");
                     }
+                    continue;
+                }
+                Write::Redact(network, msgid) => {
+                    unindex.execute(params![network, msgid])?;
+                    blank.execute(params![network, msgid])?;
+                    drop_reactions.execute(params![network, msgid])?;
                     continue;
                 }
                 Write::Flush(_) => continue,
@@ -771,6 +812,39 @@ mod tests {
             .collect();
         assert_eq!(got, [("bob", "👍"), ("carol", "👍")]);
         assert!(lines[1].reactions.is_empty());
+    }
+
+    #[test]
+    fn redacted_messages_lose_their_text_search_and_reactions() {
+        let store = Store::in_memory().unwrap();
+        store.add_network("{}").unwrap();
+        let mut secret = with_id("#a", 10, Some("s"));
+        secret.text = "my password is hunter2".into();
+        secret.plain = secret.text.clone();
+        store.insert(secret).unwrap();
+        store.insert(with_id("#a", 20, Some("k"))).unwrap();
+        store
+            .react(NewReaction {
+                network: 1,
+                msgid: "s".into(),
+                nick: "bob".into(),
+                emoji: "😬".into(),
+                time: 15,
+                remove: false,
+            })
+            .unwrap();
+        assert_eq!(store.search("hunter2", None, None, 10).unwrap().len(), 1);
+
+        store.redact(1, "s").unwrap();
+        store.redact(1, "s").unwrap(); // again: no harm
+        store.redact(1, "unknown").unwrap();
+        let lines = store.backlog(1, "#a", None, 10).unwrap();
+        assert_eq!(lines.len(), 2, "the row stays, in place");
+        assert!(lines[0].redacted && lines[0].text.is_empty() && lines[0].reactions.is_empty());
+        assert!(!lines[1].redacted && !lines[1].text.is_empty());
+        assert!(store.search("hunter2", None, None, 10).unwrap().is_empty());
+        // The index is still consistent: other messages are still found.
+        assert_eq!(store.search("at", None, None, 10).unwrap().len(), 1);
     }
 
     #[test]

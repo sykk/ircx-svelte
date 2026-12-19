@@ -54,6 +54,8 @@ pub(crate) struct NetworkState {
     replaying: bool,
     /// `message-tags` is enabled: client tags (replies, reactions) get through.
     message_tags: bool,
+    /// `draft/message-redaction` is enabled.
+    redaction: bool,
 }
 
 /// Where to resume a buffer's chat history from.
@@ -90,6 +92,7 @@ impl NetworkState {
             chathistory: false,
             replaying: false,
             message_tags: false,
+            redaction: false,
         }
     }
 
@@ -234,6 +237,14 @@ impl NetworkState {
             Event::CapsEnabled(caps) => {
                 if caps.iter().any(|c| c == "message-tags") {
                     self.message_tags = true;
+                }
+                if caps.iter().any(|c| c == "draft/message-redaction") {
+                    self.redaction = true;
+                }
+                if caps
+                    .iter()
+                    .any(|c| c == "message-tags" || c == "draft/message-redaction")
+                {
                     out.push(self.features());
                 }
                 if caps
@@ -250,6 +261,14 @@ impl NetworkState {
             Event::CapsDisabled(caps) => {
                 if caps.iter().any(|c| c == "message-tags") {
                     self.message_tags = false;
+                }
+                if caps.iter().any(|c| c == "draft/message-redaction") {
+                    self.redaction = false;
+                }
+                if caps
+                    .iter()
+                    .any(|c| c == "message-tags" || c == "draft/message-redaction")
+                {
                     out.push(self.features());
                 }
                 if caps
@@ -308,7 +327,10 @@ impl NetworkState {
             .get("batch")
             .and_then(|r| self.batches.get(r))
             .is_some_and(|t| t == "chathistory" || t == "draft/chathistory");
-        let is_chat = matches!(msg.command.as_str(), "PRIVMSG" | "NOTICE" | "TAGMSG");
+        let is_chat = matches!(
+            msg.command.as_str(),
+            "PRIVMSG" | "NOTICE" | "TAGMSG" | "REDACT"
+        );
         if self.replaying && !is_chat {
             return; // only messages are replayed (no event-playback)
         }
@@ -327,6 +349,26 @@ impl NetworkState {
         match msg.command.as_str() {
             "PRIVMSG" | "NOTICE" => self.on_privmsg(&msg, &from, out),
             "TAGMSG" => self.on_tagmsg(&msg, &from, out),
+            // REDACT <target> <msgid> [:<reason>]
+            "REDACT" => {
+                let (Some(target), Some(msgid)) = (p(0), p(1)) else {
+                    return;
+                };
+                if from.is_empty() || msgid.is_empty() {
+                    return;
+                }
+                let buffer = self.chat_buffer(&msg, target, &from);
+                if buffer == SERVER_BUFFER {
+                    return;
+                }
+                out.push(CoreEvent::Redacted {
+                    network: self.id,
+                    buffer,
+                    msgid: msgid.to_owned(),
+                    by: from.clone(),
+                    reason: p(2).filter(|r| !r.is_empty()).map(str::to_owned),
+                });
+            }
             "JOIN" => {
                 let Some(chan) = p(0) else { return };
                 let key = self.key(chan);
@@ -677,6 +719,18 @@ impl NetworkState {
             }
             "CAP" | "PING" | "PONG" | "ACK" => {}
             // Standard replies: FAIL/WARN/NOTE <command> <code> [context...] :<description>
+            // FAIL REDACT <code> <target> <msgid> :<description>
+            "FAIL" if p(0) == Some("REDACT") && p(2).is_some() && p(3).is_some() => {
+                let (target, msgid) = (p(2).unwrap_or(""), p(3).unwrap_or(""));
+                // The target is where we tried: a channel, or the person
+                // whose conversation it is.
+                out.push(CoreEvent::RedactFailed {
+                    network: self.id,
+                    buffer: target.to_owned(),
+                    msgid: msgid.to_owned(),
+                    reason: msg.trailing().unwrap_or("not allowed").to_owned(),
+                });
+            }
             "FAIL" | "WARN" | "NOTE" => {
                 let kind = if msg.command == "FAIL" {
                     LineKind::Error
@@ -734,6 +788,7 @@ impl NetworkState {
             replies: self.client_tag_allowed("draft/reply"),
             reactions: self.client_tag_allowed("draft/react"),
             typing: self.client_tag_allowed("typing"),
+            redaction: self.redaction,
         }
     }
 
@@ -1343,6 +1398,58 @@ mod tests {
             feed(&mut s, "@+draft/react=👍 :bob!b@h TAGMSG #rust").is_empty(),
             "needs a message to react to"
         );
+    }
+
+    #[test]
+    fn redaction() {
+        let mut s = NetworkState::new(NetworkId(1), "me".into());
+        let ev = feed(&mut s, ":bob!b@h REDACT #rust m1 :oops, wrong channel");
+        assert_eq!(
+            ev,
+            [CoreEvent::Redacted {
+                network: NetworkId(1),
+                buffer: "#rust".into(),
+                msgid: "m1".into(),
+                by: "bob".into(),
+                reason: Some("oops, wrong channel".into()),
+            }]
+        );
+        // In a private chat: the other person's conversation; no reason.
+        let ev = feed(&mut s, ":bob!b@h REDACT me m2");
+        assert!(
+            matches!(&ev[..], [CoreEvent::Redacted { buffer, reason: None, .. }] if buffer == "bob")
+        );
+        // Our own, echoed: the conversation we sent it to.
+        let ev = feed(&mut s, ":me!m@h REDACT bob m3");
+        assert!(matches!(&ev[..], [CoreEvent::Redacted { buffer, .. }] if buffer == "bob"));
+        assert!(feed(&mut s, ":bob!b@h REDACT #rust").is_empty(), "no msgid");
+
+        let ev = feed(
+            &mut s,
+            ":srv FAIL REDACT REDACT_FORBIDDEN #rust m9 :You may only delete your own messages",
+        );
+        assert_eq!(
+            ev,
+            [CoreEvent::RedactFailed {
+                network: NetworkId(1),
+                buffer: "#rust".into(),
+                msgid: "m9".into(),
+                reason: "You may only delete your own messages".into(),
+            }]
+        );
+        // Other FAILs still go to the server buffer.
+        let ev = feed(&mut s, ":srv FAIL REDACT UNKNOWN_ERROR :Something broke");
+        assert!(matches!(first_line(&ev).kind, LineKind::Error));
+
+        let ev = s.handle(Event::CapsEnabled(vec!["draft/message-redaction".into()]));
+        assert!(ev.iter().any(|e| matches!(
+            e,
+            CoreEvent::Features {
+                redaction: true,
+                replies: false,
+                ..
+            }
+        )));
     }
 
     #[test]

@@ -9,6 +9,9 @@ jobs:
         image: ghcr.io/ergochat/ergo:stable
         # 6697 is TLS with a self-signed certificate (pinning and CertFP tests).
         ports: ["6667:6667", "6697:6697"]
+        # Same settings as scripts/ergo.sh: allow deleting your own messages.
+        env:
+          ERGO__HISTORY__RETENTION__ALLOW_INDIVIDUAL_DELETE: "true"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

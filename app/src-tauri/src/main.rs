@@ -71,6 +71,18 @@ async fn send_input(
 }
 
 #[tauri::command]
+async fn redact(
+    core: State<'_, Core>,
+    network: NetworkId,
+    buffer: String,
+    msgid: String,
+    reason: Option<String>,
+) -> CmdResult<()> {
+    core.redact(network, &buffer, &msgid, reason.as_deref())
+        .map_err(err)
+}
+
+#[tauri::command]
 async fn typing(
     core: State<'_, Core>,
     network: NetworkId,
@@ -395,6 +407,7 @@ fn main() {
             mark_read,
             react,
             typing,
+            redact,
             set_watched,
             app_settings,
             set_app_settings,

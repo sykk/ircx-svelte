@@ -3,9 +3,13 @@
 #   scripts/ergo.sh        start (or restart) it
 #   scripts/ergo.sh stop   remove it
 # Plaintext on 127.0.0.1:6667, TLS (self-signed) on 127.0.0.1:6697.
+# Its data (accounts, history) lives in the ircx-ergo-data volume.
 set -euo pipefail
 NAME=ircx-ergo
 IMAGE=ghcr.io/ergochat/ergo:stable
+# Settings beyond Ergo's defaults, as environment overrides:
+#   message deletion (draft/message-redaction) for your own messages.
+SETTINGS=(-e ERGO__HISTORY__RETENTION__ALLOW_INDIVIDUAL_DELETE=true)
 
 if [[ "${1:-}" == "stop" ]]; then
   docker rm -f "$NAME" >/dev/null && echo "stopped $NAME"
@@ -13,5 +17,6 @@ if [[ "${1:-}" == "stop" ]]; then
 fi
 
 docker rm -f "$NAME" ircclient-ergo >/dev/null 2>&1 || true
-docker run -d --name "$NAME" -p 127.0.0.1:6667:6667 -p 127.0.0.1:6697:6697 "$IMAGE" >/dev/null
+docker run -d --name "$NAME" -p 127.0.0.1:6667:6667 -p 127.0.0.1:6697:6697 \
+  -v "${ERGO_VOLUME:-ircx-ergo-data}:/ircd" "${SETTINGS[@]}" "$IMAGE" >/dev/null
 echo "Ergo running on 127.0.0.1:6667 (container: $NAME)"
