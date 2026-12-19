@@ -64,6 +64,27 @@ async fn wait_for(
     }
 }
 
+/// Waits until each of `wants` has matched an event, in any order (events
+/// from different connections aren't ordered). Returns them in `wants` order.
+async fn wait_all(
+    events: &mut Receiver<CoreEvent>,
+    what: &str,
+    wants: &[&dyn Fn(&CoreEvent) -> bool],
+) -> Vec<CoreEvent> {
+    let mut got: Vec<Option<CoreEvent>> = vec![None; wants.len()];
+    while got.iter().any(Option::is_none) {
+        let ev = wait_for(events, what, |e| {
+            wants.iter().zip(&got).any(|(w, g)| g.is_none() && w(e))
+        })
+        .await;
+        let i = (0..wants.len())
+            .find(|&i| got[i].is_none() && wants[i](&ev))
+            .unwrap();
+        got[i] = Some(ev);
+    }
+    got.into_iter().map(Option::unwrap).collect()
+}
+
 async fn connect(
     core: &Core,
     nick: &str,
@@ -701,6 +722,122 @@ async fn read_markers_sync_between_clients_of_one_account() {
     })
     .await;
     for n in [a, b, other] {
+        core.disconnect(n, None).unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs a local Ergo server (scripts/ergo.sh)"]
+async fn replies_and_reactions() {
+    let id = unique();
+    let chan = format!("#rr-{id}");
+    let core = Core::in_memory();
+    let mut events = core.subscribe();
+
+    let a = connect(&core, &format!("rra{id}"), &[&chan], None).await;
+    wait_for(
+        &mut events,
+        "a joined",
+        |e| matches!(e, CoreEvent::Joined { network, .. } if *network == a),
+    )
+    .await;
+    let b = connect(&core, &format!("rrb{id}"), &[&chan], None).await;
+    wait_for(
+        &mut events,
+        "b joined",
+        |e| matches!(e, CoreEvent::Joined { network, .. } if *network == b),
+    )
+    .await;
+    // Ergo allows client tags: both sides can reply and react.
+    let snap = core.snapshot().await.unwrap();
+    assert!(
+        snap.networks.iter().all(|n| n.replies && n.reactions),
+        "features: {:?}",
+        snap.networks
+            .iter()
+            .map(|n| (n.replies, n.reactions))
+            .collect::<Vec<_>>()
+    );
+
+    core.input(a, &chan, "lunch?").unwrap();
+    let parent = match wait_for(
+        &mut events,
+        "b sees the question",
+        |e| matches!(e, CoreEvent::Line(l) if l.network == b && l.text == "lunch?"),
+    )
+    .await
+    {
+        CoreEvent::Line(l) => l.msgid.expect("Ergo gives messages a msgid"),
+        _ => unreachable!(),
+    };
+
+    // A reply carries the parent's msgid, on both sides.
+    core.input_reply(b, &chan, "yes!", Some(&parent)).unwrap();
+    let is_reply = |net: NetworkId| move |e: &CoreEvent| matches!(e, CoreEvent::Line(l) if l.network == net && l.text == "yes!");
+    for got in wait_all(
+        &mut events,
+        "the reply on both sides",
+        &[&is_reply(a), &is_reply(b)],
+    )
+    .await
+    {
+        assert!(
+            matches!(got, CoreEvent::Line(l) if l.reply_to.as_deref() == Some(parent.as_str()))
+        );
+    }
+    // A command never replies.
+    core.input_reply(b, &chan, "/me nods", Some(&parent))
+        .unwrap();
+    let me_line = wait_for(
+        &mut events,
+        "action",
+        |e| matches!(e, CoreEvent::Line(l) if l.network == a && l.text == "nods"),
+    )
+    .await;
+    assert!(
+        matches!(me_line, CoreEvent::Line(l) if l.reply_to.as_deref() == Some(parent.as_str())),
+        "/me is a message, so it can reply"
+    );
+
+    // Reactions arrive, are stored, and can be taken back.
+    core.react(b, &chan, &parent, "🍕", false).unwrap();
+    core.react(a, &chan, &parent, "👍", false).unwrap();
+    let reacted = |net: NetworkId, by: &'static str| move |e: &CoreEvent| matches!(e, CoreEvent::Reaction { network, nick, .. } if *network == net && nick.starts_with(by));
+    for got in wait_all(
+        &mut events,
+        "reactions",
+        &[&reacted(a, "rrb"), &reacted(b, "rra")],
+    )
+    .await
+    {
+        assert!(
+            matches!(got, CoreEvent::Reaction { msgid, remove: false, own: false, .. } if msgid == parent)
+        );
+    }
+    core.react(b, &chan, &parent, "🍕", true).unwrap();
+    let unreacted = |net: NetworkId, own_echo: bool| move |e: &CoreEvent| matches!(e, CoreEvent::Reaction { network, remove: true, own, .. } if *network == net && *own == own_echo);
+    // Both stores settle: a hears it, b gets its own echo.
+    wait_all(
+        &mut events,
+        "unreact",
+        &[&unreacted(a, false), &unreacted(b, true)],
+    )
+    .await;
+
+    let backlog = core.backlog(a, &chan, None, 50).await.unwrap();
+    let question = backlog
+        .iter()
+        .find(|m| m.msgid.as_deref() == Some(parent.as_str()))
+        .unwrap();
+    let got: Vec<_> = question
+        .reactions
+        .iter()
+        .map(|r| r.emoji.as_str())
+        .collect();
+    assert_eq!(got, ["👍"], "the pizza was taken back");
+    let answer = backlog.iter().find(|m| m.text == "yes!").unwrap();
+    assert_eq!(answer.reply_to.as_deref(), Some(parent.as_str()));
+    for n in [a, b] {
         core.disconnect(n, None).unwrap();
     }
 }

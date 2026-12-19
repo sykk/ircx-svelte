@@ -11,7 +11,9 @@ fingerprint, IRC colors and links, highlight words, notifications and a tray ico
 **Phase 2 (in progress):** chat history: messages sent while you were away are fetched
 when you reconnect or join (IRCv3 `chathistory`), without repeats or notifications. Read markers:
 a "New messages" line shows where you left off, unread counts survive restarts, and reading
-on one client marks it read on your others (IRCv3 `draft/read-marker`).
+on one client marks it read on your others (IRCv3 `draft/read-marker`). Replies and reactions:
+hover a message to reply to it (shown with a quote of what it answers) or react with an emoji;
+click a reaction to add or take back yours (IRCv3 `+draft/reply`, `+draft/react`).
 Tested against [Ergo](https://github.com/ergochat/ergo).
 
 ## Layout
@@ -83,7 +85,7 @@ openssl req -x509 -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 
 
 ## What's next
 
-Phase 2, next: replies/reactions, typing, redaction, multiline, soju; older
+Phase 2, next: typing, redaction, multiline, soju; older
 server history when scrolling past what's stored locally.
 Also from ircx-old: per-conversation notification levels, away after idle, Appearance
 settings (themes).

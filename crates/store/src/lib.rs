@@ -42,6 +42,27 @@ pub struct NewMessage {
     pub own: bool,
     pub highlight: bool,
     pub msgid: Option<String>,
+    /// The msgid this message replies to (IRCv3 `+draft/reply`).
+    pub reply_to: Option<String>,
+}
+
+/// Someone adding (or taking back) an emoji reaction to a message.
+#[derive(Debug, Clone)]
+pub struct NewReaction {
+    pub network: i64,
+    /// The message reacted to.
+    pub msgid: String,
+    pub nick: String,
+    pub emoji: String,
+    pub time: i64,
+    pub remove: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Reaction {
+    pub nick: String,
+    pub emoji: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -57,6 +78,9 @@ pub struct StoredMessage {
     pub own: bool,
     pub highlight: bool,
     pub msgid: Option<String>,
+    pub reply_to: Option<String>,
+    /// Reactions to this message, oldest first.
+    pub reactions: Vec<Reaction>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -75,6 +99,7 @@ pub struct BufferInfo {
 
 enum Write {
     Message(NewMessage),
+    Reaction(NewReaction),
     Flush(mpsc::Sender<()>),
 }
 
@@ -84,7 +109,7 @@ pub struct Store {
     writer: mpsc::Sender<Write>,
 }
 
-const SCHEMA_VERSION: i32 = 4;
+const SCHEMA_VERSION: i32 = 5;
 /// How long the writer waits to gather more messages into one transaction.
 const BATCH_WINDOW: Duration = Duration::from_millis(200);
 const BATCH_MAX: usize = 500;
@@ -274,6 +299,13 @@ impl Store {
             .map_err(|_| StoreError::WriterGone)
     }
 
+    /// Queues a reaction (or its removal), written in order with messages.
+    pub fn react(&self, reaction: NewReaction) -> Result<()> {
+        self.writer
+            .send(Write::Reaction(reaction))
+            .map_err(|_| StoreError::WriterGone)
+    }
+
     /// Waits until every queued message is written.
     pub fn flush(&self) -> Result<()> {
         let (tx, rx) = mpsc::channel();
@@ -295,7 +327,7 @@ impl Store {
         self.flush()?;
         let mut rows = self.read(|c| {
             let mut stmt = c.prepare(
-                "SELECT m.id, m.network, b.name, m.time, m.kind, m.nick, m.text, m.own, m.highlight, m.msgid
+                "SELECT m.id, m.network, b.name, m.time, m.kind, m.nick, m.text, m.own, m.highlight, m.msgid, m.reply_to
                  FROM messages m JOIN buffers b ON b.network = m.network AND b.key = m.buffer
                  WHERE m.network = ?1 AND m.buffer = ?2 AND m.time < ?3
                  ORDER BY m.time DESC, m.id DESC LIMIT ?4",
@@ -304,7 +336,25 @@ impl Store {
                 .collect::<rusqlite::Result<Vec<_>>>()
         })?;
         rows.reverse();
+        self.attach_reactions(network, &mut rows)?;
         Ok(rows)
+    }
+
+    fn attach_reactions(&self, network: i64, rows: &mut [StoredMessage]) -> Result<()> {
+        self.read(|c| {
+            let mut stmt = c.prepare_cached(
+                "SELECT nick, emoji FROM reactions WHERE network = ?1 AND msgid = ?2 ORDER BY time, rowid",
+            )?;
+            for m in rows.iter_mut() {
+                let Some(msgid) = &m.msgid else { continue };
+                m.reactions = stmt
+                    .query_map(params![network, msgid], |r| {
+                        Ok(Reaction { nick: r.get(0)?, emoji: r.get(1)? })
+                    })?
+                    .collect::<rusqlite::Result<_>>()?;
+            }
+            Ok(())
+        })
     }
 
     /// Full-text search over message text and nicks, newest first.
@@ -322,7 +372,7 @@ impl Store {
         self.flush()?;
         self.read(|c| {
             let mut stmt = c.prepare(
-                "SELECT m.id, m.network, b.name, m.time, m.kind, m.nick, m.text, m.own, m.highlight, m.msgid
+                "SELECT m.id, m.network, b.name, m.time, m.kind, m.nick, m.text, m.own, m.highlight, m.msgid, m.reply_to
                  FROM messages_fts f
                  JOIN messages m ON m.id = f.rowid
                  JOIN buffers b ON b.network = m.network AND b.key = m.buffer
@@ -384,6 +434,8 @@ fn row_to_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredMessage> {
         own: r.get(7)?,
         highlight: r.get(8)?,
         msgid: r.get(9)?,
+        reply_to: r.get(10)?,
+        reactions: Vec::new(),
     })
 }
 
@@ -491,7 +543,23 @@ fn migrate(conn: &Connection) -> Result<()> {
             COMMIT;",
         )?;
     }
-    debug_assert_eq!(SCHEMA_VERSION, 4, "add a migration step above");
+    if version < 5 {
+        conn.execute_batch(
+            "BEGIN;
+            ALTER TABLE messages ADD COLUMN reply_to TEXT;
+            CREATE TABLE reactions (
+                network INTEGER NOT NULL REFERENCES networks(id) ON DELETE CASCADE,
+                msgid TEXT NOT NULL,
+                nick TEXT NOT NULL,
+                emoji TEXT NOT NULL,
+                time INTEGER NOT NULL,
+                PRIMARY KEY (network, msgid, nick, emoji)
+            );
+            PRAGMA user_version = 5;
+            COMMIT;",
+        )?;
+    }
+    debug_assert_eq!(SCHEMA_VERSION, 5, "add a migration step above");
     Ok(())
 }
 
@@ -504,11 +572,11 @@ fn writer_loop(conn: &mut Connection, rx: mpsc::Receiver<Write>) {
         let deadline = std::time::Instant::now() + BATCH_WINDOW;
         loop {
             match next.take() {
-                Some(Write::Message(m)) => batch.push(m),
                 Some(Write::Flush(w)) => {
                     waiters.push(w);
                     break; // flush right away
                 }
+                Some(w) => batch.push(w),
                 None => {}
             }
             if batch.len() >= BATCH_MAX {
@@ -535,7 +603,7 @@ fn writer_loop(conn: &mut Connection, rx: mpsc::Receiver<Write>) {
     }
 }
 
-fn write_batch(conn: &mut Connection, batch: &[NewMessage]) -> rusqlite::Result<()> {
+fn write_batch(conn: &mut Connection, batch: &[Write]) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
     {
         let mut upsert_buffer = tx.prepare_cached(
@@ -543,10 +611,31 @@ fn write_batch(conn: &mut Connection, batch: &[NewMessage]) -> rusqlite::Result<
              ON CONFLICT (network, key) DO UPDATE SET name = excluded.name, closed = 0",
         )?;
         let mut insert = tx.prepare_cached(
-            "INSERT OR IGNORE INTO messages (network, buffer, time, kind, nick, text, plain, own, highlight, msgid)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT OR IGNORE INTO messages (network, buffer, time, kind, nick, text, plain, own, highlight, msgid, reply_to)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         )?;
-        for m in batch {
+        let mut react = tx.prepare_cached(
+            "INSERT OR IGNORE INTO reactions (network, msgid, nick, emoji, time) VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
+        let mut unreact = tx.prepare_cached(
+            "DELETE FROM reactions WHERE network = ?1 AND msgid = ?2 AND nick = ?3 AND emoji = ?4",
+        )?;
+        for w in batch {
+            let m = match w {
+                Write::Message(m) => m,
+                Write::Reaction(r) => {
+                    let result = if r.remove {
+                        unreact.execute(params![r.network, r.msgid, r.nick, r.emoji])
+                    } else {
+                        react.execute(params![r.network, r.msgid, r.nick, r.emoji, r.time])
+                    };
+                    if let Err(e) = result {
+                        tracing::debug!(error = %e, "skipping reaction for unknown network");
+                    }
+                    continue;
+                }
+                Write::Flush(_) => continue,
+            };
             // A message for a network deleted meanwhile fails the foreign key; skip it.
             if let Err(e) = upsert_buffer.execute(params![m.network, m.buffer_key, m.buffer_name]) {
                 tracing::debug!(error = %e, "skipping message for unknown network");
@@ -562,7 +651,8 @@ fn write_batch(conn: &mut Connection, batch: &[NewMessage]) -> rusqlite::Result<
                 m.plain,
                 m.own,
                 m.highlight,
-                m.msgid
+                m.msgid,
+                m.reply_to
             ])?;
         }
     }
@@ -586,6 +676,7 @@ mod tests {
             own: false,
             highlight: false,
             msgid: msgid.map(Into::into),
+            reply_to: None,
         }
     }
 
@@ -650,6 +741,39 @@ mod tests {
     }
 
     #[test]
+    fn replies_and_reactions_come_back_with_the_backlog() {
+        let store = Store::in_memory().unwrap();
+        store.add_network("{}").unwrap();
+        let mut reply = with_id("#a", 20, Some("r"));
+        reply.reply_to = Some("p".into());
+        store.insert(with_id("#a", 10, Some("p"))).unwrap();
+        store.insert(reply).unwrap();
+        let react = |nick: &str, emoji: &str, remove| NewReaction {
+            network: 1,
+            msgid: "p".into(),
+            nick: nick.into(),
+            emoji: emoji.into(),
+            time: 30,
+            remove,
+        };
+        store.react(react("bob", "👍", false)).unwrap();
+        store.react(react("bob", "👍", false)).unwrap(); // repeated: kept once
+        store.react(react("carol", "👍", false)).unwrap();
+        store.react(react("carol", "🎉", false)).unwrap();
+        store.react(react("carol", "🎉", true)).unwrap(); // taken back
+
+        let lines = store.backlog(1, "#a", None, 10).unwrap();
+        assert_eq!(lines[1].reply_to.as_deref(), Some("p"));
+        let got: Vec<_> = lines[0]
+            .reactions
+            .iter()
+            .map(|r| (r.nick.as_str(), r.emoji.as_str()))
+            .collect();
+        assert_eq!(got, [("bob", "👍"), ("carol", "👍")]);
+        assert!(lines[1].reactions.is_empty());
+    }
+
+    #[test]
     fn app_settings_round_trip() {
         let store = Store::in_memory().unwrap();
         assert_eq!(store.setting("app").unwrap(), None);
@@ -671,6 +795,7 @@ mod tests {
             own: false,
             highlight: false,
             msgid: None,
+            reply_to: None,
         }
     }
 

@@ -59,6 +59,9 @@ function ensureNetwork(info) {
       online: [],
       /** { fingerprint, reason } when the server's certificate was rejected. */
       untrusted: null,
+      /** The connection lets us reply to / react to messages. */
+      replies: false,
+      reactions: false,
     };
     ensureBuffer(info.id, SERVER_BUFFER);
   } else {
@@ -172,7 +175,14 @@ export function selectRelative(step) {
 }
 
 function toLine(l) {
-  return { ...l, uid: nextUid++ };
+  return { ...l, reactions: l.reactions ?? [], uid: nextUid++ };
+}
+
+/** Adds or removes one person's emoji on a line, keeping first-seen order. */
+function applyReaction(line, nick, emoji, remove) {
+  const same = (r) => r.emoji === emoji && fold(r.nick) === fold(nick);
+  if (remove) line.reactions = line.reactions.filter((r) => !same(r));
+  else if (!line.reactions.some(same)) line.reactions = [...line.reactions, { nick, emoji }];
 }
 
 /** Loads a page of older history into a buffer. */
@@ -243,11 +253,27 @@ export function applyEvent(ev) {
       if (ev.status.state === 'connecting') n.untrusted = null;
       if (ev.status.state !== 'connected') {
         n.online = [];
+        n.replies = false;
+        n.reactions = false;
         for (const b of Object.values(n.buffers)) {
           b.joined = false;
           b.users = [];
         }
       }
+      break;
+    }
+    case 'features': {
+      const n = app.networks[ev.network];
+      if (!n) return;
+      n.replies = ev.replies;
+      n.reactions = ev.reactions;
+      break;
+    }
+    case 'reaction': {
+      const b = ensureBuffer(ev.network, ev.buffer);
+      // Not loaded: it's stored, and comes back with that page of history.
+      const line = b?.lines.findLast((l) => l.msgid === ev.msgid);
+      if (line) applyReaction(line, ev.nick, ev.emoji, ev.remove);
       break;
     }
     case 'presence': {
@@ -361,6 +387,8 @@ export async function init() {
       n.nick = net.nick;
       n.serverName = net.serverName;
       n.online = net.online ?? [];
+      n.replies = net.replies ?? false;
+      n.reactions = net.reactions ?? false;
       for (const ch of net.joined) ensureBuffer(n.id, ch).joined = true;
     }
     for (const info of snap.buffers) {
