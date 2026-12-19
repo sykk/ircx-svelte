@@ -23,8 +23,12 @@
     tick().then(() => panel?.focus());
   });
 
+  /** Where Escape would throw away typing: text fields, not checkboxes or menus. */
   const isTextEntry = (el) =>
-    el instanceof HTMLElement && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName));
+    el instanceof HTMLElement &&
+    (el.isContentEditable ||
+      el.tagName === 'TEXTAREA' ||
+      (el.tagName === 'INPUT' && !/^(checkbox|radio|button|submit|reset|range|color|file)$/.test(el.type)));
 
   function onkeydown(e) {
     if (e.key !== 'Escape') return;

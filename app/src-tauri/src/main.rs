@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 
 use chat_core::{
     AppSettings, Appearance, BouncerNetworkForm, Core, CoreEvent, NetworkForm, NetworkId,
-    NetworkInfo, Snapshot, Status, StoredMessage, TypingState,
+    NetworkInfo, NotifyLevel, Snapshot, Status, StoredMessage, TypingState,
 };
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
 use tauri_plugin_notification::NotificationExt;
@@ -329,17 +329,45 @@ async fn set_app_settings(
         )
         || turning_on(settings.notify_watched_online, before.notify_watched_online)
     {
-        use tauri_plugin_notification::PermissionState;
-        if app.notification().permission_state().map_err(err)? != PermissionState::Granted
-            && app.notification().request_permission().map_err(err)? != PermissionState::Granted
-        {
-            return Err("Your desktop refused notifications for ircx. Allow them in its settings and try again.".into());
-        }
+        ask_to_notify(&app)?;
     }
     Ok(AppSettingsView {
         settings: core.set_app_settings(settings).map_err(err)?,
         tray_available: tray.enabled,
     })
+}
+
+/// Sets how much a conversation, or with no buffer a whole network, may
+/// interrupt you. No level goes back to the defaults.
+#[tauri::command]
+async fn set_notify_level(
+    app: AppHandle,
+    core: State<'_, Core>,
+    tray: State<'_, tray::TrayState>,
+    network: NetworkId,
+    buffer: Option<String>,
+    level: Option<NotifyLevel>,
+) -> CmdResult<AppSettingsView> {
+    if matches!(level, Some(NotifyLevel::All | NotifyLevel::Highlights)) {
+        ask_to_notify(&app)?;
+    }
+    Ok(AppSettingsView {
+        settings: core
+            .set_notify_level(network, buffer.as_deref(), level)
+            .map_err(err)?,
+        tray_available: tray.enabled,
+    })
+}
+
+/// Asks the desktop for permission to notify, if it hasn't given it yet.
+fn ask_to_notify(app: &AppHandle) -> CmdResult<()> {
+    use tauri_plugin_notification::PermissionState;
+    if app.notification().permission_state().map_err(err)? != PermissionState::Granted
+        && app.notification().request_permission().map_err(err)? != PermissionState::Granted
+    {
+        return Err("Your desktop refused notifications for ircx. Allow them in its settings and try again.".into());
+    }
+    Ok(())
 }
 
 /// Decides which events become desktop notifications.
@@ -373,17 +401,13 @@ impl Notifier {
                     show(app, format!("{nick} is online"), String::new());
                 }
             }
-            // History lines were sent while we were away: shown, not announced.
-            CoreEvent::Line(line) if line.highlight && !line.history => {
-                let query = !line.buffer.starts_with(['#', '&']);
-                let wanted = if query {
-                    settings.notify_direct_messages
-                } else {
-                    settings.notify_highlights
-                };
-                if wanted && !quiet(settings) && !window_focused(app) {
-                    notify(app, line);
-                }
+            // The levels and defaults decide; history (sent while we were away) never notifies.
+            CoreEvent::Line(line)
+                if settings.wants_notification(line)
+                    && !quiet(settings)
+                    && !window_focused(app) =>
+            {
+                notify(app, line);
             }
             _ => {}
         }
@@ -552,6 +576,7 @@ fn main() {
             install_plugin,
             remove_plugin,
             open_plugins_folder,
+            set_notify_level,
         ])
         .build(tauri::generate_context!())
         .expect("error while building the app");

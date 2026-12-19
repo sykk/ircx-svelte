@@ -1,6 +1,7 @@
 <script>
   import { invoke } from '@tauri-apps/api/core';
   import { onMount, tick } from 'svelte';
+  import BellIcon from './components/BellIcon.svelte';
   import MessageList from './components/MessageList.svelte';
   import RichText from './components/RichText.svelte';
   import SearchPanel from './components/SearchPanel.svelte';
@@ -17,6 +18,7 @@
     localLine,
     networkList,
     nickTint,
+    notifyLevel,
     openSettings,
     pendingJoins,
     pluginCommands,
@@ -316,16 +318,19 @@
       {#if statusText(n)}<div class="net-status">{statusText(n)}</div>{/if}
       {#each sortedBuffers(n) as b (b.key)}
         {@const online = b.name !== SERVER_BUFFER && !isChannel(b.name) ? presence(n, b.name) : null}
+        {@const muted = b.name !== SERVER_BUFFER && notifyLevel(n.id, b.name) === 'mute'}
         <div
           class="buffer"
           class:active={app.current?.network === n.id && app.current?.buffer === b.key}
           class:parted={isChannel(b.name) && !b.joined}
-          class:highlight={b.highlight}
+          class:highlight={b.highlight && !muted}
+          class:muted
         >
           <button class="buffer-name" onclick={() => select(n.id, b.name)}>
             <span class="name">
               {#if online !== null}<span class="presence" class:online title={online ? 'Online' : 'Offline'}></span>{/if}{label(b.name)}
             </span>
+            {#if muted}<span class="muted-mark" title="Muted"><BellIcon muted size={12} /></span>{/if}
             {#if b.unread}<span class="badge">{b.unread > 99 ? '99+' : b.unread}</span>{/if}
           </button>
           {#if b.name !== SERVER_BUFFER}
@@ -348,6 +353,15 @@
         {#if buf.topic}<span class="topic" title={buf.topic}><RichText text={buf.topic} /></span>{:else}<span class="topic"></span>{/if}
         {#if net.nick}<span class="me">{net.nick}</span>{/if}
         <button class="icon" class:on={showSearch} title="Search (Ctrl+F)" onclick={() => (showSearch = !showSearch)}>⌕</button>
+        {#if buf.name !== SERVER_BUFFER}
+          {@const level = notifyLevel(net.id, buf.name)}
+          <button
+            class="icon"
+            class:on={level !== null}
+            title={level === 'mute' ? 'Muted: change notifications' : level === 'all' ? 'Every message notifies: change' : level === 'highlights' ? 'Highlights only: change' : 'Notifications for this conversation'}
+            onclick={() => openSettings('notifications', 'here')}><BellIcon muted={level === 'mute'} /></button
+          >
+        {/if}
         {#if isChannel(buf.name)}
           <button class="icon" class:on={showUsers} title="Toggle user list" onclick={() => (showUsers = !showUsers)}>☰</button>
         {/if}
@@ -557,6 +571,21 @@
   .highlight .badge {
     background: var(--highlight);
     color: white;
+  }
+  .buffer.muted .name {
+    opacity: 0.7;
+  }
+  .muted .badge {
+    background: none;
+    color: var(--fg-faint);
+    font-weight: 400;
+    padding: 0;
+  }
+  .muted-mark {
+    display: flex;
+    margin-left: auto;
+    color: var(--fg-faint);
+    flex-shrink: 0;
   }
   .add {
     margin-top: 14px;

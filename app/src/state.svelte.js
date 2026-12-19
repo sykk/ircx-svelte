@@ -31,7 +31,31 @@ export const app = $state({
   /** Installed plugins (chat_plugins::PluginInfo), for Settings → Plugins
    *  and completing their /commands. */
   plugins: [],
+  /** Notification levels that differ from the defaults: { network, buffer | null,
+   *  level: 'all' | 'highlights' | 'mute' }. A conversation's rule wins over its network's. */
+  notifyRules: [],
 });
+
+/** The level for a conversation, else its network's, else null (the defaults). */
+export function notifyLevel(network, buffer) {
+  const key = buffer == null ? null : fold(buffer);
+  const find = (k) => app.notifyRules.find((r) => r.network === network && (r.buffer == null ? null : fold(r.buffer)) === k);
+  return (key != null && find(key)?.level) || find(null)?.level || null;
+}
+
+/** The rule set on exactly this conversation (or network, for a null buffer). */
+export function ownNotifyLevel(network, buffer) {
+  const key = buffer == null ? null : fold(buffer);
+  return app.notifyRules.find((r) => r.network === network && (r.buffer == null ? null : fold(r.buffer)) === key)?.level ?? null;
+}
+
+/** Sets a conversation's (or a whole network's) level; null goes back to the
+ *  defaults. Returns the saved app settings. */
+export async function setNotifyLevel(network, buffer, level) {
+  const saved = await invoke('set_notify_level', { network, buffer, level });
+  app.notifyRules = saved.notifyRules ?? [];
+  return saved;
+}
 
 /** Reads the installed plugins again. */
 export async function reloadPlugins() {
@@ -84,9 +108,11 @@ async function loadAppearance() {
   if (settings.status === 'fulfilled' && settings.value.appearance) {
     app.appearance = { ...DEFAULT_APPEARANCE, ...settings.value.appearance };
   }
+  if (settings.status === 'fulfilled') app.notifyRules = settings.value.notifyRules ?? [];
 }
 
-/** Opens settings, optionally at a network's form (`network: null` adds one). */
+/** Opens settings, optionally at a network's form (`network: null` adds one),
+ *  or with 'here' on the Notifications page, at the open conversation's level. */
 export function openSettings(section = 'notifications', setup = null) {
   app.settings = section;
   app.setup = setup;
@@ -392,6 +418,7 @@ export function applyEvent(ev) {
       break;
     case 'networkRemoved': {
       delete app.networks[ev.network];
+      app.notifyRules = app.notifyRules.filter((r) => r.network !== ev.network);
       if (app.current?.network === ev.network) {
         const first = networkList()[0];
         app.current = first ? { network: first.id, buffer: fold(SERVER_BUFFER) } : null;
