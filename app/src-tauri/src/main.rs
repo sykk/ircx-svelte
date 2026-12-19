@@ -199,7 +199,8 @@ impl Notifier {
                     show(app, format!("{nick} is online"), String::new());
                 }
             }
-            CoreEvent::Line(line) if line.highlight => {
+            // History lines were sent while we were away: shown, not announced.
+            CoreEvent::Line(line) if line.highlight && !line.history => {
                 let query = !line.buffer.starts_with(['#', '&']);
                 let wanted = if query {
                     settings.notify_direct_messages

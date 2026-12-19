@@ -56,7 +56,12 @@ pub const SUPPORTED: &[&str] = &[
     "away-notify",
     "batch",
     "cap-notify",
+    "chathistory",
     "chghost",
+    "draft/chathistory",
+    // Joins/parts in history as real events (dropped for now) rather than
+    // as messages from a "HistServ" bot.
+    "draft/event-playback",
     "echo-message",
     "extended-join",
     "invite-notify",

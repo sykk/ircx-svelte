@@ -36,7 +36,34 @@ pub(crate) struct NetworkState {
     /// Nicks to MONITOR once registration (the MOTD) is done.
     monitor: Vec<String>,
     monitor_sent: bool,
+    /// Open `BATCH`es: reference tag -> batch type.
+    batches: HashMap<String, String>,
+    /// msgids seen on this connection, so history doesn't repeat live lines.
+    seen: HashSet<String>,
+    /// Newest known message per buffer key: where chat history resumes.
+    resume: HashMap<String, Resume>,
+    /// Private buffers to fetch history for once registered.
+    queries: Vec<String>,
+    /// Buffers we've asked history for on this connection.
+    history_asked: HashSet<String>,
+    /// The server supports `CHATHISTORY` (cap enabled).
+    chathistory: bool,
+    /// True while handling a message from a chat history batch.
+    replaying: bool,
 }
+
+/// Where to resume a buffer's chat history from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Resume {
+    pub time: i64,
+    pub msgid: Option<String>,
+}
+
+/// The most messages to ask for at once.
+const HISTORY_LIMIT: usize = 200;
+/// How many to show for a buffer with no stored history (say, a new channel).
+const HISTORY_FIRST: usize = 50;
+const SEEN_MAX: usize = 10_000;
 
 impl NetworkState {
     pub(crate) fn new(id: NetworkId, nick: String) -> Self {
@@ -51,7 +78,64 @@ impl NetworkState {
             outgoing: Vec::new(),
             monitor: Vec::new(),
             monitor_sent: false,
+            batches: HashMap::new(),
+            seen: HashSet::new(),
+            resume: HashMap::new(),
+            queries: Vec::new(),
+            history_asked: HashSet::new(),
+            chathistory: false,
+            replaying: false,
         }
+    }
+
+    /// Where each buffer's history resumes (keys folded like `buffer_key`),
+    /// and the private buffers to fetch history for after registering.
+    pub(crate) fn with_history(
+        mut self,
+        resume: HashMap<String, Resume>,
+        queries: Vec<String>,
+    ) -> Self {
+        self.resume = resume;
+        self.queries = queries;
+        self
+    }
+
+    /// Asks the server for what was said in `target` since we last saw it.
+    fn request_history(&mut self, target: &str) {
+        if !self.chathistory {
+            return;
+        }
+        let key = crate::buffer_key(target);
+        if !self.history_asked.insert(key.clone()) {
+            return;
+        }
+        let server_max = self
+            .isupport
+            .get("CHATHISTORY")
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(usize::MAX);
+        let params = match self.resume.get(&key) {
+            Some(r) => {
+                let anchor = match &r.msgid {
+                    Some(id) => format!("msgid={id}"),
+                    None => format!("timestamp={}", iso_time(r.time)),
+                };
+                vec![
+                    "AFTER".into(),
+                    target.to_owned(),
+                    anchor,
+                    HISTORY_LIMIT.min(server_max).to_string(),
+                ]
+            }
+            None => vec![
+                "LATEST".into(),
+                target.to_owned(),
+                "*".into(),
+                HISTORY_FIRST.min(server_max).to_string(),
+            ],
+        };
+        self.outgoing.push(Message::new("CHATHISTORY", params));
     }
 
     /// Nicks to watch with MONITOR on this connection.
@@ -97,6 +181,35 @@ impl NetworkState {
     }
 
     pub(crate) fn handle(&mut self, event: Event) -> Vec<CoreEvent> {
+        let out = self.handle_inner(event);
+        for e in &out {
+            if let CoreEvent::Line(l) = e
+                && l.buffer != SERVER_BUFFER
+            {
+                // Resume from server msgids; lines without one (our own quit,
+                // local notices) carry our clock, which can't place them in the
+                // server's history. Timestamps only for servers without msgids.
+                let key = crate::buffer_key(&l.buffer);
+                let better = match self.resume.get(&key) {
+                    None => true,
+                    Some(r) if l.msgid.is_some() => r.msgid.is_none() || r.time <= l.time,
+                    Some(r) => r.msgid.is_none() && r.time <= l.time,
+                };
+                if better {
+                    self.resume.insert(
+                        key,
+                        Resume {
+                            time: l.time,
+                            msgid: l.msgid.clone(),
+                        },
+                    );
+                }
+            }
+        }
+        out
+    }
+
+    fn handle_inner(&mut self, event: Event) -> Vec<CoreEvent> {
         let mut out = Vec::new();
         match event {
             Event::Registered { nick } => {
@@ -114,12 +227,24 @@ impl NetworkState {
                 name,
             }),
             Event::CapsEnabled(caps) => {
+                if caps
+                    .iter()
+                    .any(|c| c == "chathistory" || c == "draft/chathistory")
+                {
+                    self.chathistory = true;
+                }
                 out.push(self.server_line(
                     LineKind::Server,
                     format!("Capabilities enabled: {}", caps.join(" ")),
                 ));
             }
             Event::CapsDisabled(caps) => {
+                if caps
+                    .iter()
+                    .any(|c| c == "chathistory" || c == "draft/chathistory")
+                {
+                    self.chathistory = false;
+                }
                 out.push(self.server_line(
                     LineKind::Server,
                     format!("Capabilities removed: {}", caps.join(" ")),
@@ -165,6 +290,24 @@ impl NetworkState {
     }
 
     fn on_message(&mut self, msg: Message, out: &mut Vec<CoreEvent>) {
+        self.replaying = msg
+            .tags
+            .get("batch")
+            .and_then(|r| self.batches.get(r))
+            .is_some_and(|t| t == "chathistory" || t == "draft/chathistory");
+        let is_chat = msg.command == "PRIVMSG" || msg.command == "NOTICE";
+        if self.replaying && !is_chat {
+            return; // only messages are replayed (no event-playback)
+        }
+        if is_chat && let Some(id) = msg.tags.get("msgid").filter(|m| !m.is_empty()) {
+            if self.seen.contains(id) {
+                return; // already shown (live, or in an earlier batch)
+            }
+            if self.seen.len() >= SEEN_MAX {
+                self.seen.clear();
+            }
+            self.seen.insert(id.to_owned());
+        }
         let from = msg.nick().unwrap_or("").to_owned();
         let p = |i: usize| msg.param(i);
 
@@ -185,6 +328,7 @@ impl NetworkState {
                         network: self.id,
                         channel: chan.to_owned(),
                     });
+                    self.request_history(chan);
                     // Learn who's away and logged in.
                     self.auto_who.insert(key);
                     let who = if self.isupport.whox() {
@@ -460,6 +604,9 @@ impl NetworkState {
             "376" | "422" => {
                 self.default_line(&msg, out);
                 self.send_monitor(out);
+                for q in std::mem::take(&mut self.queries) {
+                    self.request_history(&q);
+                }
             }
             // RPL_MONONLINE / RPL_MONOFFLINE: <me> :target[!user@host][,target...]
             "730" | "731" => {
@@ -491,7 +638,16 @@ impl NetworkState {
                     ),
                 ));
             }
-            "CAP" | "PING" | "PONG" | "BATCH" | "ACK" => {}
+            "BATCH" => {
+                let Some(r) = p(0) else { return };
+                if let Some(r) = r.strip_prefix('+') {
+                    self.batches
+                        .insert(r.to_owned(), p(1).unwrap_or("").to_owned());
+                } else if let Some(r) = r.strip_prefix('-') {
+                    self.batches.remove(r);
+                }
+            }
+            "CAP" | "PING" | "PONG" | "ACK" => {}
             // Standard replies: FAIL/WARN/NOTE <command> <code> [context...] :<description>
             "FAIL" | "WARN" | "NOTE" => {
                 let kind = if msg.command == "FAIL" {
@@ -557,6 +713,8 @@ impl NetworkState {
             if name.eq_ignore_ascii_case("ACTION") {
                 kind = LineKind::Action;
                 body = arg;
+            } else if self.replaying {
+                return; // old CTCP requests: nothing to show or answer
             } else {
                 let what = if is_notice {
                     "CTCP reply"
@@ -759,6 +917,7 @@ impl NetworkState {
                 .get("msgid")
                 .filter(|m| !m.is_empty())
                 .map(str::to_owned),
+            history: self.replaying,
         })
     }
 
@@ -833,6 +992,13 @@ pub(crate) fn contains_word(text: &str, word: &str) -> bool {
     })
 }
 
+/// `2026-12-18T20:00:00.000Z`, the timestamp format CHATHISTORY uses.
+fn iso_time(ms: i64) -> String {
+    jiff::Timestamp::from_millisecond(ms)
+        .map(|t| t.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
+        .unwrap_or_else(|_| "*".into())
+}
+
 pub(crate) fn server_line(network: NetworkId, kind: LineKind, text: String) -> CoreEvent {
     CoreEvent::Line(Line {
         network,
@@ -844,6 +1010,7 @@ pub(crate) fn server_line(network: NetworkId, kind: LineKind, text: String) -> C
         own: false,
         highlight: false,
         msgid: None,
+        history: false,
     })
 }
 
@@ -907,6 +1074,132 @@ mod tests {
             ),
             _ => None,
         })
+    }
+
+    fn with_chathistory(resume: &[(&str, i64, Option<&str>)], queries: &[&str]) -> NetworkState {
+        let resume = resume
+            .iter()
+            .map(|(k, t, m)| {
+                (
+                    k.to_string(),
+                    Resume {
+                        time: *t,
+                        msgid: m.map(Into::into),
+                    },
+                )
+            })
+            .collect();
+        let mut s = NetworkState::new(NetworkId(1), "me".into())
+            .with_history(resume, queries.iter().map(|q| q.to_string()).collect());
+        s.handle(Event::CapsEnabled(vec![
+            "draft/chathistory".into(),
+            "batch".into(),
+        ]));
+        feed(&mut s, ":srv 005 me CHATHISTORY=100 :are supported");
+        s
+    }
+
+    fn sent(s: &mut NetworkState) -> Vec<String> {
+        s.take_outgoing().iter().map(|m| m.to_string()).collect()
+    }
+
+    #[test]
+    fn asks_for_history_on_join_and_after_registering() {
+        let mut s = with_chathistory(
+            &[
+                ("#known", 1_000, Some("abc")),
+                ("#old", 1_797_640_000_000, None),
+                ("bob", 5, Some("b1")),
+            ],
+            &["bob"],
+        );
+        feed(&mut s, ":me!m@h JOIN #known");
+        feed(&mut s, ":me!m@h JOIN #new");
+        feed(&mut s, ":me!m@h JOIN #old");
+        let out: Vec<String> = sent(&mut s)
+            .into_iter()
+            .filter(|l| l.starts_with("CHATHISTORY"))
+            .collect();
+        assert_eq!(
+            out,
+            [
+                "CHATHISTORY AFTER #known msgid=abc 100",
+                "CHATHISTORY LATEST #new * 50",
+                "CHATHISTORY AFTER #old timestamp=2026-12-19T00:26:40.000Z 100",
+            ]
+        );
+        feed(&mut s, ":srv 376 me :End of MOTD");
+        assert_eq!(sent(&mut s), ["CHATHISTORY AFTER bob msgid=b1 100"]);
+        // Asked once per connection.
+        feed(&mut s, ":me!m@h PART #known");
+        feed(&mut s, ":me!m@h JOIN #known");
+        assert!(sent(&mut s).iter().all(|l| !l.starts_with("CHATHISTORY")));
+    }
+
+    #[test]
+    fn no_history_requests_without_the_cap() {
+        let mut s = NetworkState::new(NetworkId(1), "me".into());
+        feed(&mut s, ":me!m@h JOIN #rust");
+        assert!(sent(&mut s).iter().all(|l| !l.starts_with("CHATHISTORY")));
+    }
+
+    #[test]
+    fn resumes_from_server_msgids_not_local_lines() {
+        let mut s = with_chathistory(&[], &[]);
+        feed(&mut s, ":me!m@h JOIN #rust");
+        feed(
+            &mut s,
+            "@msgid=m9;time=2026-12-18T20:00:00.000Z :bob!b@h PRIVMSG #rust :hi",
+        );
+        // Our own quit has no msgid and our clock's time; it mustn't become the anchor.
+        feed(&mut s, ":me!m@h QUIT :bye");
+        assert_eq!(s.resume["#rust"].msgid.as_deref(), Some("m9"));
+    }
+
+    #[test]
+    fn history_batches_are_marked_and_deduplicated() {
+        let mut s = with_chathistory(&[], &[]);
+        feed(&mut s, ":me!m@h JOIN #rust");
+        sent(&mut s);
+        // A live message arrives before the history reply that also contains it.
+        let live = feed(
+            &mut s,
+            "@msgid=m2;time=2026-12-18T20:00:02.000Z :bob!b@h PRIVMSG #rust :live one",
+        );
+        assert!(!first_line(&live).history);
+
+        feed(&mut s, ":srv BATCH +h1 chathistory #rust");
+        let old = feed(
+            &mut s,
+            "@batch=h1;msgid=m1;time=2026-12-18T20:00:01.000Z :alice!a@h PRIVMSG #rust :earlier, me",
+        );
+        let dup = feed(
+            &mut s,
+            "@batch=h1;msgid=m2;time=2026-12-18T20:00:02.000Z :bob!b@h PRIVMSG #rust :live one",
+        );
+        let ctcp = feed(
+            &mut s,
+            "@batch=h1;msgid=m3 :carol!c@h PRIVMSG me :\x01VERSION\x01",
+        );
+        let join = feed(&mut s, "@batch=h1 :dave!d@h JOIN #rust");
+        feed(&mut s, ":srv BATCH -h1");
+
+        let l = first_line(&old);
+        assert!(
+            l.history && l.highlight,
+            "history keeps highlights (for unread), marked as history"
+        );
+        assert_eq!(l.time, 1_797_624_001_000);
+        assert!(dup.is_empty(), "a msgid already shown live isn't repeated");
+        assert!(
+            ctcp.is_empty() && sent(&mut s).is_empty(),
+            "old CTCP requests are neither shown nor answered"
+        );
+        assert!(join.is_empty(), "only messages are replayed");
+
+        // After the batch, messages are live again.
+        let after = feed(&mut s, "@msgid=m4 :bob!b@h PRIVMSG #rust :now");
+        assert!(!first_line(&after).history);
     }
 
     #[test]

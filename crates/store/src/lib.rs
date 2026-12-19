@@ -5,6 +5,7 @@
 //! transactions, so a busy channel never blocks the network code. Reads use a
 //! separate connection (WAL mode lets both run at once).
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -77,7 +78,7 @@ pub struct Store {
     writer: mpsc::Sender<Write>,
 }
 
-const SCHEMA_VERSION: i32 = 2;
+const SCHEMA_VERSION: i32 = 3;
 /// How long the writer waits to gather more messages into one transaction.
 const BATCH_WINDOW: Duration = Duration::from_millis(200);
 const BATCH_MAX: usize = 500;
@@ -291,6 +292,28 @@ impl Store {
     }
 
     /// The newest message time in a buffer, if any.
+    /// The newest stored message of every buffer on a network, as
+    /// `buffer key -> (time, msgid)`: where to resume chat history from.
+    /// Messages with a server msgid win over newer ones without (those carry
+    /// our clock, not the server's).
+    pub fn latest_per_buffer(
+        &self,
+        network: i64,
+    ) -> Result<HashMap<String, (i64, Option<String>)>> {
+        self.flush()?;
+        self.read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT buffer, time, msgid FROM (
+                    SELECT buffer, time, msgid,
+                        ROW_NUMBER() OVER (PARTITION BY buffer ORDER BY msgid IS NULL, time DESC, id DESC) AS n
+                    FROM messages WHERE network = ?1
+                ) WHERE n = 1",
+            )?;
+            stmt.query_map([network], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
+                .collect()
+        })
+    }
+
     pub fn last_time(&self, network: i64, key: &str) -> Result<Option<i64>> {
         self.flush()?;
         self.read(|c| {
@@ -403,7 +426,20 @@ fn migrate(conn: &Connection) -> Result<()> {
             COMMIT;",
         )?;
     }
-    debug_assert_eq!(SCHEMA_VERSION, 2, "add a migration step above");
+    if version < 3 {
+        // Chat history can deliver a message we already have; a msgid is
+        // unique per network, so keep the first copy and ignore repeats.
+        conn.execute_batch(
+            "BEGIN;
+            DELETE FROM messages WHERE msgid IS NOT NULL AND id NOT IN (
+                SELECT MIN(id) FROM messages WHERE msgid IS NOT NULL GROUP BY network, msgid
+            );
+            CREATE UNIQUE INDEX messages_by_msgid ON messages (network, msgid) WHERE msgid IS NOT NULL;
+            PRAGMA user_version = 3;
+            COMMIT;",
+        )?;
+    }
+    debug_assert_eq!(SCHEMA_VERSION, 3, "add a migration step above");
     Ok(())
 }
 
@@ -455,7 +491,7 @@ fn write_batch(conn: &mut Connection, batch: &[NewMessage]) -> rusqlite::Result<
              ON CONFLICT (network, key) DO UPDATE SET name = excluded.name, closed = 0",
         )?;
         let mut insert = tx.prepare_cached(
-            "INSERT INTO messages (network, buffer, time, kind, nick, text, plain, own, highlight, msgid)
+            "INSERT OR IGNORE INTO messages (network, buffer, time, kind, nick, text, plain, own, highlight, msgid)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         )?;
         for m in batch {
@@ -484,6 +520,39 @@ fn write_batch(conn: &mut Connection, batch: &[NewMessage]) -> rusqlite::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn with_id(buffer: &str, time: i64, msgid: Option<&str>) -> NewMessage {
+        NewMessage {
+            network: 1,
+            buffer_key: buffer.into(),
+            buffer_name: buffer.into(),
+            time,
+            kind: "message".into(),
+            nick: Some("alice".into()),
+            text: format!("at {time}"),
+            plain: format!("at {time}"),
+            own: false,
+            highlight: false,
+            msgid: msgid.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn repeated_msgids_are_stored_once_and_latest_is_known() {
+        let store = Store::in_memory().unwrap();
+        let net = store.add_network("{}").unwrap();
+        assert_eq!(net, 1);
+        store.insert(with_id("#a", 10, Some("x1"))).unwrap();
+        store.insert(with_id("#a", 20, Some("x2"))).unwrap();
+        store.insert(with_id("#a", 20, Some("x2"))).unwrap(); // from chat history again
+        store.insert(with_id("#b", 5, None)).unwrap();
+        store.insert(with_id("#b", 6, None)).unwrap();
+        store.insert(with_id("#a", 30, None)).unwrap(); // our own quit, say
+        assert_eq!(store.backlog(1, "#a", None, 10).unwrap().len(), 3);
+        let latest = store.latest_per_buffer(1).unwrap();
+        assert_eq!(latest["#a"], (20, Some("x2".to_owned())));
+        assert_eq!(latest["#b"], (6, None));
+    }
 
     #[test]
     fn app_settings_round_trip() {

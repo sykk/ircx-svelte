@@ -146,6 +146,10 @@ pub struct Line {
     pub highlight: bool,
     /// The IRCv3 `msgid` tag, for replies/reactions later.
     pub msgid: Option<String>,
+    /// Fetched with chat history (sent while we weren't there): shown and
+    /// stored, but never notified.
+    #[serde(default)]
+    pub history: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

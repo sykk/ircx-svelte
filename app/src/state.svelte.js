@@ -170,7 +170,10 @@ export function localLine(networkId, bufferName, text, kind = 'error') {
 }
 
 function pushLine(b, line) {
-  b.lines.push(toLine(line));
+  // Chat history can arrive after newer lines (our own join, say): keep time order.
+  let i = b.lines.length;
+  while (i > 0 && b.lines[i - 1].time > line.time) i--;
+  b.lines.splice(i, 0, toLine(line));
   if (b.lines.length > MAX_LINES) {
     b.lines.splice(0, b.lines.length - MAX_LINES);
     b.noMoreHistory = false; // trimmed lines can be loaded again
@@ -284,8 +287,9 @@ export function applyEvent(ev) {
         b.unread += 1;
         if (ev.highlight) b.highlight = true;
       }
-      // A new buffer's history is the lines it just got.
-      if (!b.historyLoaded && b.lines.length === 1) b.historyLoaded = true;
+      // A brand-new buffer's history is the lines it just got. (Not for chat
+      // history: the buffer may have older stored lines still to load.)
+      if (!b.historyLoaded && !ev.history && b.lines.length === 1) b.historyLoaded = true;
       break;
     }
   }

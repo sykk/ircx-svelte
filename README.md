@@ -7,6 +7,9 @@ automatic reconnect, searchable history in SQLite, IRCv3 Tier 1 (away/account tr
 WHOX, STS, MONITOR, mode tracking, standard replies), SASL SCRAM-SHA-256 / EXTERNAL /
 PLAIN, client certificates (CertFP), trusting self-signed server certificates by
 fingerprint, IRC colors and links, highlight words, notifications and a tray icon.
+
+**Phase 2 (in progress):** chat history: messages sent while you were away are fetched
+when you reconnect or join (IRCv3 `chathistory`), without repeats or notifications.
 Tested against [Ergo](https://github.com/ergochat/ergo).
 
 ## Layout
@@ -78,6 +81,7 @@ openssl req -x509 -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 
 
 ## What's next
 
-Phase 2: chathistory, read markers, replies/reactions, typing, redaction, multiline, soju.
+Phase 2, next: read markers, replies/reactions, typing, redaction, multiline, soju; older
+server history when scrolling past what's stored locally.
 Also from ircx-old: per-conversation notification levels, away after idle, Appearance
 settings (themes).
