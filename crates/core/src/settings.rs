@@ -43,7 +43,14 @@ pub struct NetworkSettings {
     /// account's server and login, bound to this network.
     #[serde(default)]
     pub bouncer: Option<BouncerLink>,
+    /// What this network is told when you go away after being idle.
+    /// `None` uses [`DEFAULT_AWAY_MESSAGE`].
+    #[serde(default)]
+    pub away_message: Option<String>,
 }
+
+/// The away message auto-away uses when a network has none of its own.
+pub const DEFAULT_AWAY_MESSAGE: &str = "Away from the keyboard";
 
 /// A network on a soju bouncer account (`soju.im/bouncer-networks`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -82,6 +89,7 @@ impl NetworkSettings {
             channels: Vec::new(),
             monitor: Vec::new(),
             bouncer: None,
+            away_message: None,
         }
     }
 
@@ -96,6 +104,7 @@ impl NetworkSettings {
         self.sasl_username = clean(self.sasl_username);
         self.tls_pin = clean(self.tls_pin).map(|p| p.replace(':', "").to_ascii_lowercase());
         self.client_cert = clean(self.client_cert);
+        self.away_message = clean(self.away_message);
         self.channels = clean_list(self.channels);
         self.monitor = clean_list(self.monitor);
         self
@@ -133,6 +142,9 @@ pub struct AppSettings {
     /// How the window looks (the Appearance page). Saved on its own with
     /// [`crate::Core::set_appearance`].
     pub appearance: Appearance,
+    /// Minutes without using ircx before every network is told you're away.
+    /// `None` never does.
+    pub away_after: Option<u32>,
     /// Conversations and networks that don't follow the defaults above.
     /// Saved on their own with [`crate::Core::set_notify_level`].
     pub notify_rules: Vec<NotifyRule>,
@@ -248,6 +260,7 @@ impl Default for AppSettings {
             close_to_tray: true,
             send_typing: true,
             appearance: Appearance::default(),
+            away_after: None,
             notify_rules: Vec::new(),
         }
     }
@@ -313,6 +326,7 @@ impl AppSettings {
 
     pub(crate) fn normalized(mut self) -> Self {
         self.appearance = self.appearance.normalized();
+        self.away_after = self.away_after.filter(|m| *m > 0).map(|m| m.min(24 * 60));
         // One rule per conversation (and per network); the last one set wins.
         let mut rules: Vec<NotifyRule> = Vec::new();
         for mut r in self.notify_rules.into_iter().rev() {
@@ -401,6 +415,26 @@ mod tests {
         .normalized();
         assert_eq!(s.highlight_words, ["deploy"]);
         assert_eq!(s.quiet_hours, None);
+
+        let never = AppSettings {
+            away_after: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(never.normalized().away_after, None);
+        let long = AppSettings {
+            away_after: Some(100_000),
+            ..Default::default()
+        };
+        assert_eq!(long.normalized().away_after, Some(24 * 60), "at most a day");
+    }
+
+    #[test]
+    fn away_message_is_trimmed() {
+        let mut s = NetworkSettings::new("irc.example", 6697, true, "me");
+        s.away_message = Some("  ".into());
+        assert_eq!(s.clone().normalized().away_message, None);
+        s.away_message = Some(" lunch ".into());
+        assert_eq!(s.normalized().away_message.as_deref(), Some("lunch"));
     }
 
     fn rule(network: i64, buffer: Option<&str>, level: NotifyLevel) -> NotifyRule {

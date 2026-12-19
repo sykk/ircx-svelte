@@ -92,6 +92,14 @@
     { value: 'highlights', label: 'Highlights only' },
     { value: 'mute', label: 'Nothing (muted)' },
   ];
+  const AWAY_AFTER = [
+    [0, 'Never'],
+    [5, '5 minutes'],
+    [10, '10 minutes'],
+    [15, '15 minutes'],
+    [30, '30 minutes'],
+    [60, 'An hour'],
+  ];
   const LEVEL_NAMES = { all: 'Every message', highlights: 'Highlights only', mute: 'Muted' };
 
   async function setLevel(network, buffer, level) {
@@ -230,6 +238,24 @@
     </section>
 
     <section class="group">
+      <h3>When you're away from the keyboard</h3>
+      <label class="field narrow">
+        <span>Say you're away after</span>
+        <select value={String(s.awayAfter ?? 0)} onchange={(e) => save({ awayAfter: Number(e.currentTarget.value) || null })}>
+          {#each AWAY_AFTER as [value, label] (value)}<option value={String(value)}>{label}</option>{/each}
+        </select>
+      </label>
+      <p class="note">
+        Every connected network is told, with the away message in its own settings. Using ircx
+        brings you back: typing, clicking or switching to its window.
+      </p>
+      <p class="note">
+        An away you set yourself with /away is left alone: this neither replaces your reason nor
+        clears it when you come back. /back (or /away on its own) clears it.
+      </p>
+    </section>
+
+    <section class="group">
       <h3>Typing</h3>
       <CheckField
         label="Let people see when you're typing"
@@ -360,5 +386,8 @@
   }
   .level {
     min-width: 7em;
+  }
+  .narrow {
+    max-width: 220px;
   }
 </style>

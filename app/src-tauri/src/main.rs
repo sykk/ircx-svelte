@@ -359,6 +359,13 @@ async fn set_notify_level(
     })
 }
 
+/// You used the window (typed, clicked, scrolled, focused it). The UI sends
+/// this at most every 30 seconds; it brings you back from auto-away.
+#[tauri::command]
+fn activity(core: State<'_, Core>) {
+    core.activity();
+}
+
 /// Asks the desktop for permission to notify, if it hasn't given it yet.
 fn ask_to_notify(app: &AppHandle) -> CmdResult<()> {
     use tauri_plugin_notification::PermissionState;
@@ -531,6 +538,15 @@ fn main() {
                 // Subscribe before connecting so no early events are missed.
                 let forward = tauri::async_runtime::spawn(forward_events(handle, core.clone()));
                 core.start();
+                // Auto-away: idle long enough goes away on every network.
+                let idle_core = core.clone();
+                tauri::async_runtime::spawn(async move {
+                    let mut every = tokio::time::interval(std::time::Duration::from_secs(15));
+                    loop {
+                        every.tick().await;
+                        idle_core.check_idle();
+                    }
+                });
                 let _ = forward.await;
             });
             Ok(())
@@ -577,6 +593,7 @@ fn main() {
             remove_plugin,
             open_plugins_folder,
             set_notify_level,
+            activity,
         ])
         .build(tauri::generate_context!())
         .expect("error while building the app");
