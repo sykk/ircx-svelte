@@ -89,6 +89,25 @@ pub enum CoreEvent {
         replies: bool,
         reactions: bool,
         typing: bool,
+        /// Messages can be deleted (`draft/message-redaction`).
+        redaction: bool,
+    },
+    /// A message was deleted (by its sender, or a channel operator).
+    Redacted {
+        network: NetworkId,
+        buffer: String,
+        msgid: String,
+        /// Who deleted it.
+        by: String,
+        reason: Option<String>,
+    },
+    /// The server refused to delete a message.
+    RedactFailed {
+        network: NetworkId,
+        buffer: String,
+        msgid: String,
+        /// The server's explanation.
+        reason: String,
     },
     /// Someone's typing state in a buffer changed (IRCv3 `+typing`).
     /// The UI expires `Active` after 6s and `Paused` after 30s on its own.

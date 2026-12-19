@@ -100,6 +100,8 @@ pub struct NetworkSnapshot {
     pub reactions: bool,
     /// The connection carries typing notifications (`+typing`).
     pub typing: bool,
+    /// Messages can be deleted (`draft/message-redaction`).
+    pub redaction: bool,
 }
 
 struct Net {
@@ -116,6 +118,7 @@ struct Net {
     replies: bool,
     reactions: bool,
     typing: bool,
+    redaction: bool,
     client: Option<Client>,
     /// Set while a connection task runs; cancelling stops reconnects.
     cancel: Option<CancellationToken>,
@@ -310,8 +313,8 @@ impl Core {
         let mut networks = Vec::new();
         for id in ids {
             let info = self.info(id).await?;
-            let (status, nick, server_name, joined, online, replies, reactions, typing) = self
-                .with_net(id, |n| {
+            let (status, nick, server_name, joined, online, replies, reactions, typing, redaction) =
+                self.with_net(id, |n| {
                     (
                         n.status.clone(),
                         n.nick.clone(),
@@ -321,6 +324,7 @@ impl Core {
                         n.replies,
                         n.reactions,
                         n.typing,
+                        n.redaction,
                     )
                 })?;
             networks.push(NetworkSnapshot {
@@ -333,6 +337,7 @@ impl Core {
                 replies,
                 reactions,
                 typing,
+                redaction,
             });
         }
         let store = self.inner.store.clone();
@@ -610,6 +615,7 @@ impl Core {
                         n.replies = false;
                         n.reactions = false;
                         n.typing = false;
+                        n.redaction = false;
                     });
                 }
                 Err(irc_client::Error::UntrustedCert {
@@ -758,11 +764,13 @@ impl Core {
                 replies,
                 reactions,
                 typing,
+                redaction,
                 ..
             } => {
                 n.replies = *replies;
                 n.reactions = *reactions;
                 n.typing = *typing;
+                n.redaction = *redaction;
             }
             CoreEvent::NetworkName { name, .. } => n.server_name = Some(name.clone()),
             CoreEvent::Joined { channel, .. } => {
@@ -845,6 +853,11 @@ impl Core {
             if let Err(e) = self.inner.store.insert(message) {
                 tracing::error!(error = %e, "couldn't store message");
             }
+        }
+        if let CoreEvent::Redacted { msgid, .. } = &event
+            && let Err(e) = self.inner.store.redact(id.0, msgid)
+        {
+            tracing::error!(error = %e, "couldn't forget a deleted message");
         }
         if let CoreEvent::Reaction {
             msgid,
@@ -1032,6 +1045,39 @@ impl Core {
         Ok(())
     }
 
+    /// Asks the server to delete the message with msgid `msgid` in
+    /// `buffer` (your own, or any in a channel you operate, as the server
+    /// allows). It disappears once the server confirms; a refusal comes
+    /// back as `CoreEvent::RedactFailed`.
+    pub fn redact(
+        &self,
+        id: NetworkId,
+        buffer: &str,
+        msgid: &str,
+        reason: Option<&str>,
+    ) -> Result<()> {
+        let (client, redaction) = self.with_net(id, |n| (n.client.clone(), n.redaction))?;
+        let client = client.ok_or(CoreError::NotConnected)?;
+        if !redaction {
+            return Err(CoreError::Invalid(
+                "this server doesn't support deleting messages".into(),
+            ));
+        }
+        if buffer == SERVER_BUFFER || buffer.is_empty() || msgid.is_empty() {
+            return Err(CoreError::NoTarget);
+        }
+        let mut params = vec![buffer.to_owned(), msgid.to_owned()];
+        params.extend(
+            reason
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
+                .map(str::to_owned),
+        );
+        client
+            .send(Message::new("REDACT", params))
+            .map_err(|_| CoreError::NotConnected)
+    }
+
     /// Tells `buffer` whether we're typing (`+typing`). Does nothing when
     /// the user turned typing notifications off, the server doesn't carry
     /// them, or we're not connected: it's a courtesy, never an error.
@@ -1214,6 +1260,7 @@ impl Net {
             replies: false,
             reactions: false,
             typing: false,
+            redaction: false,
             client: None,
             cancel: None,
         }

@@ -12,6 +12,27 @@
   const isChatLine = (l) => l.kind === 'message' || l.kind === 'action' || l.kind === 'notice';
   /** The line whose emoji picker is open (by uid). */
   let picking = $state(null);
+  /** The line whose Delete is waiting for a second click (by uid). */
+  let confirming = $state(null);
+
+  /** Channel operators may delete anyone's message (if the server agrees). */
+  const amOp = $derived(
+    !!net?.nick && buffer.users.some((u) => fold(u.nick) === fold(net.nick) && /[~&@]/.test(u.prefix)),
+  );
+  const canDelete = (line) => net?.redaction && (line.own || amOp);
+
+  async function redact(line) {
+    if (confirming !== line.uid) {
+      confirming = line.uid;
+      return;
+    }
+    confirming = null;
+    try {
+      await invoke('redact', { network: networkId, buffer: buffer.name, msgid: line.msgid, reason: null });
+    } catch (e) {
+      console.warn('redact failed', e);
+    }
+  }
 
   /** Reactions grouped by emoji: [{ emoji, nicks, mine }]. */
   function grouped(reactions) {
@@ -127,13 +148,18 @@
         title={parent ? 'Show the message this replies to' : 'Replying to an earlier message (scroll up to load it)'}
         onclick={() => showParent(line.replyTo)}
       >
-        ↪ {#if parent}<span style:color={nickColor(parent.nick)}>{parent.nick}</span>
+        ↪ {#if parent?.redacted}a deleted message{:else if parent}<span style:color={nickColor(parent.nick)}>{parent.nick}</span>
           <span class="quote-text">{parent.text}</span>{:else}an earlier message{/if}
       </button>
     {/if}
     <div class="line {line.kind}" class:own={line.own} class:highlight={line.highlight} data-msgid={line.msgid}>
       <time title={new Date(line.time).toLocaleString()}>{time(line.time)}</time>
-      {#if line.kind === 'message' || line.kind === 'notice'}
+      {#if line.redacted}
+        <button class="nick" style:color={nickColor(line.nick)} onclick={() => onnick?.(line.nick)}>{line.nick}</button>
+        <span class="text deleted">
+          Message deleted{line.redactedBy && fold(line.redactedBy) !== fold(line.nick ?? '') ? ` by ${line.redactedBy}` : ''}
+        </span>
+      {:else if line.kind === 'message' || line.kind === 'notice'}
         <button class="nick" style:color={nickColor(line.nick)} onclick={() => onnick?.(line.nick)}>
           {line.kind === 'notice' ? `-${line.nick}-` : line.nick}
         </button>
@@ -146,13 +172,28 @@
       {:else}
         <span class="text"><RichText text={line.text} /></span>
       {/if}
-      {#if line.msgid && isChatLine(line) && (net?.replies || net?.reactions)}
-        <div class="actions" class:open={picking === line.uid}>
+      {#if line.msgid && !line.redacted && isChatLine(line) && (net?.replies || net?.reactions || canDelete(line))}
+        <div
+          class="actions"
+          class:open={picking === line.uid || confirming === line.uid}
+          onmouseleave={() => confirming === line.uid && (confirming = null)}
+          role="toolbar"
+          tabindex="-1"
+        >
           {#if net.reactions}
             <button title="React" aria-label="React" onclick={() => (picking = picking === line.uid ? null : line.uid)}>☺</button>
           {/if}
           {#if net.replies}
             <button title="Reply" aria-label="Reply" onclick={() => onreply?.(line)}>↩</button>
+          {/if}
+          {#if canDelete(line)}
+            <button
+              class="delete"
+              class:confirm={confirming === line.uid}
+              title={confirming === line.uid ? 'Click again to delete it for everyone' : 'Delete'}
+              aria-label={confirming === line.uid ? 'Confirm delete' : 'Delete'}
+              onclick={() => redact(line)}
+            >{confirming === line.uid ? 'Delete?' : '🗑'}</button>
           {/if}
           {#if picking === line.uid}
             <div class="picker" role="menu">
@@ -164,7 +205,7 @@
         </div>
       {/if}
     </div>
-    {#if line.reactions?.length}
+    {#if line.reactions?.length && !line.redacted}
       <div class="reactions">
         {#each grouped(line.reactions) as g (g.emoji)}
           <button
@@ -313,6 +354,14 @@
     font-weight: normal;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+  .text.deleted {
+    color: var(--fg-faint);
+    font-style: italic;
+  }
+  .actions button.delete.confirm {
+    color: var(--error);
+    font-weight: 600;
   }
   .reactions {
     display: flex;

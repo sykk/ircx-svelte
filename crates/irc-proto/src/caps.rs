@@ -62,6 +62,7 @@ pub const SUPPORTED: &[&str] = &[
     // Joins/parts in history as real events (dropped for now) rather than
     // as messages from a "HistServ" bot.
     "draft/event-playback",
+    "draft/message-redaction",
     "draft/read-marker",
     "echo-message",
     "extended-join",
