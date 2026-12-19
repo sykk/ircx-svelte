@@ -132,6 +132,9 @@ pub enum CoreEvent {
         nick: String,
         state: TypingState,
     },
+    /// Plugins were turned on or off, or one stopped: ask for the list
+    /// again.
+    PluginsChanged,
     /// Show this buffer (e.g. after `/query nick`).
     BufferOpened {
         network: NetworkId,

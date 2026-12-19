@@ -1,0 +1,22 @@
+[package]
+name = "chat-plugins"
+description = "Runs WebAssembly plugins in a sandbox, with the permissions the user granted"
+version.workspace = true
+edition.workspace = true
+# wasmtime's minimum.
+rust-version = "1.97"
+license.workspace = true
+
+[lib]
+name = "chat_plugins"
+
+[dependencies]
+wasmtime = { version = "51", default-features = false, features = ["cranelift", "component-model", "runtime", "std", "parallel-compilation", "cache"] }
+wasmtime-wasi = { version = "51", default-features = false, features = ["p2"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

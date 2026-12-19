@@ -188,6 +188,22 @@ impl Store {
         Ok(())
     }
 
+    /// Removes every setting whose key starts with `prefix`.
+    pub fn remove_settings_with_prefix(&self, prefix: &str) -> Result<()> {
+        self.read(|c| {
+            c.execute(
+                "DELETE FROM app_settings WHERE substr(key, 1, length(?1)) = ?1",
+                [prefix],
+            )
+        })?;
+        Ok(())
+    }
+
+    pub fn remove_setting(&self, key: &str) -> Result<()> {
+        self.read(|c| c.execute("DELETE FROM app_settings WHERE key = ?1", [key]))?;
+        Ok(())
+    }
+
     // ---- networks ----
 
     /// Saves a new network's settings (opaque JSON) and returns its id.

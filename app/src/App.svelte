@@ -19,6 +19,7 @@
     nickTint,
     openSettings,
     pendingJoins,
+    pluginCommands,
     presence,
     prettyFingerprint,
     select,
@@ -176,7 +177,7 @@
 
   function candidates(word) {
     if (word.startsWith('/') && completion === null && input.lastIndexOf(word) === 0) {
-      return COMMANDS.filter((c) => c.startsWith(word.slice(1).toLowerCase())).map((c) => '/' + c);
+      return [...COMMANDS, ...pluginCommands()].filter((c) => c.startsWith(word.slice(1).toLowerCase())).map((c) => '/' + c);
     }
     const lw = word.toLowerCase();
     // People who spoke recently first, then everyone else alphabetically.

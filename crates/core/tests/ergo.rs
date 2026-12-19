@@ -18,6 +18,9 @@ use tokio::sync::broadcast::Receiver;
 mod common;
 use common::*;
 
+#[path = "../../plugins/tests/common/mod.rs"]
+mod guest;
+
 #[tokio::test]
 #[ignore = "needs a local Ergo server (scripts/ergo.sh)"]
 async fn two_clients_chat_and_history_is_searchable() {
@@ -1160,4 +1163,68 @@ async fn older_history_is_fetched_when_scrolling_back() {
 
     core.shutdown().await;
     bob_core.shutdown().await;
+}
+
+#[tokio::test]
+#[ignore = "needs a local Ergo server (scripts/ergo.sh)"]
+async fn a_plugin_answers_in_a_channel() {
+    let id = unique();
+    let chan = format!("#plugins-{id}");
+    let dir = tempfile::tempdir().unwrap();
+    guest::install(
+        dir.path(),
+        "test",
+        &guest::manifest(&["messages:read", "messages:send"]),
+    );
+    let core = Core::with_plugins(
+        chat_store::Store::in_memory().unwrap(),
+        std::sync::Arc::new(chat_core::secrets::MemorySecrets::default()),
+        Some(dir.path().to_owned()),
+    )
+    .unwrap();
+    core.set_plugin("test", true).unwrap();
+    let mut events = core.subscribe();
+
+    let alice = connect(&core, &format!("alice{id}"), &[&chan], None).await;
+    let bob = connect(&core, &format!("bob{id}"), &[&chan], None).await;
+    wait_for(&mut events, "both in the channel", |e| {
+        matches!(e, CoreEvent::Users { network, users, .. } if *network == alice && users.len() == 2)
+    })
+    .await;
+
+    // Alice says "ping"; the plugin hears it on Bob's connection (not her
+    // own echo) and answers as Bob.
+    core.input(alice, &chan, "ping").unwrap();
+    wait_for(&mut events, "the plugin's answer", |e| {
+        matches!(e, CoreEvent::Line(l) if l.network == alice && !l.own
+            && l.nick.as_deref() == Some(&format!("bob{id}")) && l.text == format!("pong, alice{id}"))
+    })
+    .await;
+
+    // Its /command sends as Bob. Alice's connection (on this same core)
+    // hears that "ping", so the plugin answers it once, as Alice; the
+    // answer isn't a "ping", so it ends there.
+    core.input(bob, &chan, "/say ping").unwrap();
+    let answer = format!("pong, bob{id}");
+    wait_for(
+        &mut events,
+        "the answer to Bob",
+        |e| matches!(e, CoreEvent::Line(l) if l.network == bob && !l.own && l.text == answer),
+    )
+    .await;
+    let mut pongs = 0;
+    let _ = tokio::time::timeout(Duration::from_millis(1500), async {
+        loop {
+            if let Ok(CoreEvent::Line(l)) = events.recv().await
+                && l.text.starts_with("pong, ")
+            {
+                pongs += 1;
+            }
+        }
+    })
+    .await;
+    // At most Alice's own echo of it, nothing new.
+    assert!(pongs <= 1, "{pongs} more answers");
+    core.disconnect(alice, None).unwrap();
+    core.disconnect(bob, None).unwrap();
 }

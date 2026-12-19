@@ -28,7 +28,23 @@ export const app = $state({
   /** Installed themes that loaded, and those that didn't (with `problems`). */
   themes: [],
   brokenThemes: [],
+  /** Installed plugins (chat_plugins::PluginInfo), for Settings → Plugins
+   *  and completing their /commands. */
+  plugins: [],
 });
+
+/** Reads the installed plugins again. */
+export async function reloadPlugins() {
+  try {
+    app.plugins = await invoke('plugins');
+  } catch (e) {
+    console.error('could not read the plugins', e);
+  }
+}
+
+/** The /commands of plugins that are on. */
+export const pluginCommands = () =>
+  app.plugins.filter((p) => p.status === 'on').flatMap((p) => p.manifest?.commands.map((c) => c.name) ?? []);
 
 /** A nick's colour, or null when nick colours are off. */
 export const nickTint = (nick) => (app.appearance.nickColors ? nickColor(nick) : null);
@@ -499,6 +515,9 @@ export function applyEvent(ev) {
     case 'bufferOpened':
       select(ev.network, ev.buffer);
       break;
+    case 'pluginsChanged':
+      reloadPlugins();
+      break;
     case 'bufferClosed': {
       const n = app.networks[ev.network];
       if (!n) return;
@@ -554,6 +573,7 @@ export async function init() {
   let live = false;
   await listen('core-event', (e) => (live ? applyEvent(e.payload) : queued.push(e.payload)));
   await loadAppearance().catch((e) => console.error('could not load the appearance', e));
+  reloadPlugins();
   try {
     const snap = await invoke('snapshot');
     for (const net of snap.networks) {

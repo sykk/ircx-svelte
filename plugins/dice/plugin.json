@@ -1,0 +1,11 @@
+{
+  "name": "Dice",
+  "version": "1.0.0",
+  "description": "Rolls dice for everyone in the conversation to see.",
+  "author": "ircx",
+  "api": "0.1",
+  "permissions": ["messages:send"],
+  "commands": [
+    { "name": "roll", "usage": "[dice, like 2d6 or d20]", "description": "Rolls dice and says the result" }
+  ]
+}
