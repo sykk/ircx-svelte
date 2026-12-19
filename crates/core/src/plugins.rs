@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Weak, mpsc};
 
-use chat_plugins::{HostEnv, Permission, PluginHost, PluginInfo, Request};
+use chat_plugins::{HostEnv, Permission, PluginHost, PluginInfo, Request, Scope};
 use chat_store::Store;
 
 use crate::events::{CoreEvent, Line, LineKind};
@@ -18,6 +18,9 @@ use crate::{Core, CoreError, Inner, NetworkId, Result, SERVER_BUFFER};
 
 /// Turned-on plugins and what they were granted.
 const ENABLED_KEY: &str = "plugins";
+/// Where plugins may act, for those not allowed everywhere. Kept while a
+/// plugin is off, so turning it on again keeps your choice.
+const SCOPES_KEY: &str = "plugin-scopes";
 
 fn data_key(plugin: &str, key: &str) -> String {
     format!("plugin-data:{plugin}:{key}")
@@ -126,7 +129,25 @@ impl Core {
         Ok(self.inner.store.set_setting(ENABLED_KEY, &json)?)
     }
 
+    fn plugin_scopes(&self) -> BTreeMap<String, Scope> {
+        self.inner
+            .store
+            .setting(SCOPES_KEY)
+            .ok()
+            .flatten()
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_plugin_scopes(&self, scopes: &BTreeMap<String, Scope>) -> Result<()> {
+        let json = serde_json::to_string(scopes).map_err(|e| CoreError::Internal(e.to_string()))?;
+        Ok(self.inner.store.set_setting(SCOPES_KEY, &json)?)
+    }
+
     fn restore_plugins(&self) {
+        for (id, scope) in self.plugin_scopes() {
+            let _ = self.inner.plugins.set_scope(&id, scope);
+        }
         for (id, granted) in self.enabled_plugins() {
             if let Err(e) = self.inner.plugins.enable(&id, granted) {
                 tracing::warn!(plugin = id, error = %e, "couldn't turn a plugin back on");
@@ -151,6 +172,11 @@ impl Core {
         let host = &self.inner.plugins;
         let mut enabled = self.enabled_plugins();
         let info = if on {
+            // A folder that appeared since the last scan starts with no scope
+            // set in the host; the saved one goes first.
+            if let Some(scope) = self.plugin_scopes().remove(id) {
+                let _ = host.set_scope(id, scope);
+            }
             let wanted = host
                 .scan()
                 .into_iter()
@@ -170,6 +196,55 @@ impl Core {
         self.save_enabled_plugins(&enabled)?;
         self.emit(CoreEvent::PluginsChanged);
         Ok(info)
+    }
+
+    /// Sets where a plugin may act: everywhere, or only in some conversations
+    /// and networks. It applies at once, and is kept while the plugin is off.
+    pub fn set_plugin_scope(&self, id: &str, scope: Scope) -> Result<PluginInfo> {
+        let scope = scope.normalized();
+        if let Scope::Only { places } = &scope
+            && let Some(p) = places
+                .iter()
+                .find(|p| self.with_net(NetworkId(p.network), |_| ()).is_err())
+        {
+            return Err(CoreError::Invalid(format!(
+                "There's no network {} to allow it on.",
+                p.network
+            )));
+        }
+        let info = self
+            .inner
+            .plugins
+            .set_scope(id, scope.clone())
+            .map_err(CoreError::Invalid)?;
+        let mut scopes = self.plugin_scopes();
+        match scope {
+            Scope::Everywhere => scopes.remove(id),
+            only => scopes.insert(id.to_owned(), only),
+        };
+        self.save_plugin_scopes(&scopes)?;
+        self.emit(CoreEvent::PluginsChanged);
+        Ok(info)
+    }
+
+    /// Forgets a removed network in plugins' scopes.
+    pub(crate) fn plugins_forget_network(&self, network: NetworkId) {
+        let mut scopes = self.plugin_scopes();
+        let mut changed = false;
+        for (id, scope) in scopes.iter_mut() {
+            let narrower = scope.clone().without_network(network.0);
+            if narrower != *scope {
+                *scope = narrower;
+                let _ = self.inner.plugins.set_scope(id, scope.clone());
+                changed = true;
+            }
+        }
+        if changed {
+            if let Err(e) = self.save_plugin_scopes(&scopes) {
+                tracing::warn!(error = %e, "couldn't save plugin scopes");
+            }
+            self.emit(CoreEvent::PluginsChanged);
+        }
     }
 
     /// Copies a plugin folder (its plugin.json and plugin.wasm, nothing
@@ -243,6 +318,10 @@ impl Core {
         let mut enabled = self.enabled_plugins();
         enabled.remove(id);
         self.save_enabled_plugins(&enabled)?;
+        let mut scopes = self.plugin_scopes();
+        if scopes.remove(id).is_some() {
+            self.save_plugin_scopes(&scopes)?;
+        }
         std::fs::remove_dir_all(dir.join(id))
             .map_err(|e| CoreError::Internal(format!("couldn't delete {id}: {e}")))?;
         self.inner

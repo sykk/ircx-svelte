@@ -19,7 +19,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-pub use chat_plugins::{CommandSpec, Manifest, Permission, PluginInfo, Status as PluginStatus};
+pub use chat_plugins::{
+    CommandSpec, Manifest, Permission, Place as PluginPlace, PluginInfo, Scope as PluginScope,
+    Status as PluginStatus,
+};
 pub use chat_store::{BufferInfo, StoredMessage};
 use chat_store::{NewMessage, NewReaction, Store, StoreError};
 pub use events::{
@@ -683,6 +686,7 @@ impl Core {
             .await;
         self.store_secret(id, server_key(id), Some(String::new()))
             .await;
+        self.plugins_forget_network(id);
         let mut settings = self.app_settings();
         if settings.notify_rules.iter().any(|r| r.network == id) {
             settings.notify_rules.retain(|r| r.network != id);

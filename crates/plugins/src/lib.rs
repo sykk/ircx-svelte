@@ -16,6 +16,7 @@
 //! [`HostEnv::request`] after each call returns, never during it.
 
 mod manifest;
+mod scope;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -28,6 +29,7 @@ use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder};
 use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
 pub use manifest::{API_VERSIONS, CommandSpec, Manifest, Permission};
+pub use scope::{Place, SERVER_BUFFER, Scope};
 
 mod bindings {
     wasmtime::component::bindgen!({ path: "wit", world: "plugin" });
@@ -126,6 +128,8 @@ pub struct PluginInfo {
     pub manifest: Option<Manifest>,
     pub status: Status,
     pub granted: Vec<Permission>,
+    /// Where it may act.
+    pub scope: Scope,
     pub problem: Option<String>,
     /// Recent warnings and errors it logged.
     pub log: Vec<String>,
@@ -145,6 +149,7 @@ enum Job {
     List(Reply<Vec<PluginInfo>>),
     Enable(String, Vec<Permission>, Reply<Result<PluginInfo, String>>),
     Disable(String, Reply<Result<PluginInfo, String>>),
+    SetScope(String, Scope, Reply<Result<PluginInfo, String>>),
     Message(Message),
     Command(Context, String, String, Reply<Option<Result<(), String>>>),
     Outgoing(Context, String, String, Reply<Option<String>>),
@@ -191,6 +196,13 @@ impl PluginHost {
             .unwrap_or_else(|| Err("Plugins aren't running.".into()))
     }
 
+    /// Sets where a plugin may act, on or off; it applies at once and the
+    /// next time it's turned on.
+    pub fn set_scope(&self, id: &str, scope: Scope) -> Result<PluginInfo, String> {
+        self.ask(|r| Job::SetScope(id.to_owned(), scope, r))
+            .unwrap_or_else(|| Err("Plugins aren't running.".into()))
+    }
+
     /// Tells plugins allowed to read messages about one (doesn't wait).
     pub fn message(&self, message: Message) {
         let _ = self.tx.send(Job::Message(message));
@@ -215,6 +227,7 @@ impl PluginHost {
 struct State {
     id: String,
     granted: Vec<Permission>,
+    scope: Scope,
     env: Arc<dyn HostEnv>,
     wasi: WasiCtx,
     table: ResourceTable,
@@ -243,6 +256,23 @@ impl State {
 
     fn push(&mut self, p: Permission, r: Request) -> Result<(), String> {
         self.allowed(p)?;
+        let in_scope = match &r {
+            Request::Send {
+                network, target, ..
+            } => self.scope.allows(*network, target),
+            Request::Raw { network, .. } => self.scope.allows_network(*network),
+            Request::Show {
+                network, buffer, ..
+            } => self.scope.allows(*network, show_buffer(buffer)),
+        };
+        if !in_scope {
+            return Err(match &r {
+                Request::Send { target, .. } | Request::Show { buffer: target, .. } => {
+                    format!("This plugin isn't allowed in {}.", show_buffer(target))
+                }
+                Request::Raw { .. } => "This plugin isn't allowed on that network.".to_owned(),
+            });
+        }
         if self.requests.len() >= MAX_REQUESTS {
             return Err(format!("At most {MAX_REQUESTS} requests per call."));
         }
@@ -260,7 +290,7 @@ impl host::Host for State {
     }
 
     fn show(&mut self, network: NetworkId, buffer: String, text: String) {
-        if self.requests.len() < MAX_REQUESTS {
+        if self.requests.len() < MAX_REQUESTS && self.scope.allows(network, show_buffer(&buffer)) {
             self.requests.push(Request::Show {
                 network,
                 buffer,
@@ -319,6 +349,15 @@ impl host::Host for State {
     }
 }
 
+/// Where a `show` lands: an empty buffer is the server buffer.
+fn show_buffer(buffer: &str) -> &str {
+    if buffer.is_empty() {
+        SERVER_BUFFER
+    } else {
+        buffer
+    }
+}
+
 fn check_key(key: &str) -> Result<(), String> {
     if key.is_empty() || key.len() > MAX_KEY {
         return Err(format!("Keys must be 1 to {MAX_KEY} bytes."));
@@ -335,6 +374,7 @@ struct Entry {
     dir: PathBuf,
     manifest: Result<Manifest, String>,
     granted: Vec<Permission>,
+    scope: Scope,
     running: Option<Running>,
     /// Why it couldn't start or stopped.
     problem: Option<String>,
@@ -357,6 +397,7 @@ impl Entry {
             id: id.to_owned(),
             status,
             granted: self.granted.clone(),
+            scope: self.scope.clone(),
             problem: match &self.manifest {
                 Err(e) => Some(e.clone()),
                 Ok(_) => self.problem.clone(),
@@ -375,6 +416,13 @@ impl Entry {
 
     fn has(&self, p: Permission) -> bool {
         self.running.is_some() && self.granted.contains(&p)
+    }
+
+    fn set_scope(&mut self, scope: Scope) {
+        if let Some(r) = &mut self.running {
+            r.store.data_mut().scope = scope.clone();
+        }
+        self.scope = scope;
     }
 }
 
@@ -421,6 +469,15 @@ impl Worker {
                 Job::Disable(id, r) => {
                     let _ = r.send(self.disable(&id));
                 }
+                Job::SetScope(id, scope, r) => {
+                    let _ = r.send(match self.plugins.get_mut(&id) {
+                        Some(e) => {
+                            e.set_scope(scope.normalized());
+                            Ok(e.info(&id))
+                        }
+                        None => Err(format!("There's no plugin called {id}.")),
+                    });
+                }
                 Job::Message(m) => self.message(&m),
                 Job::Command(c, name, args, r) => {
                     let _ = r.send(self.command(&c, &name, &args));
@@ -465,6 +522,7 @@ impl Worker {
                             dir,
                             manifest,
                             granted: Vec::new(),
+                            scope: Scope::Everywhere,
                             running: None,
                             problem: None,
                             log: VecDeque::new(),
@@ -585,10 +643,11 @@ impl Worker {
         }
     }
 
-    fn running_with(&self, p: Permission) -> Vec<String> {
+    /// Running plugins with this permission that may act in `buffer`.
+    fn running_with(&self, p: Permission, network: NetworkId, buffer: &str) -> Vec<String> {
         self.plugins
             .iter()
-            .filter(|(_, e)| e.has(p))
+            .filter(|(_, e)| e.has(p) && e.scope.allows(network, buffer))
             .map(|(id, _)| id.clone())
             .collect()
     }
@@ -608,7 +667,7 @@ impl Worker {
             highlight: m.highlight,
             time: m.time,
         };
-        for id in self.running_with(Permission::MessagesRead) {
+        for id in self.running_with(Permission::MessagesRead, m.network, &m.buffer) {
             self.call(&id, |p, s| p.call_on_message(s, &message));
         }
     }
@@ -626,6 +685,11 @@ impl Worker {
                 "/{name} comes from the {plugin_name} plugin, which is turned off."
             )));
         }
+        if !self.plugins[&id].scope.allows(c.network, &c.buffer) {
+            return Some(Err(format!(
+                "/{name} comes from the {plugin_name} plugin, which isn't allowed here. Settings → Plugins sets where it can act."
+            )));
+        }
         let context = wit::Context {
             network: c.network,
             buffer: c.buffer.clone(),
@@ -641,7 +705,8 @@ impl Worker {
             network: c.network,
             buffer: c.buffer.clone(),
         };
-        for id in self.running_with(Permission::MessagesTransform) {
+        // Where the text goes is what counts (/msg can send elsewhere).
+        for id in self.running_with(Permission::MessagesTransform, c.network, target) {
             match self.call(&id, |p, s| p.call_on_outgoing(s, &context, target, &text)) {
                 Some(wit::Outgoing::Keep) | None => {}
                 Some(wit::Outgoing::Replace(new)) => text = new,
@@ -669,6 +734,7 @@ fn start(
     let state = State {
         id: id.to_owned(),
         granted: entry.granted.clone(),
+        scope: entry.scope.clone(),
         env: env.clone(),
         // No files, network, environment or arguments.
         wasi: WasiCtxBuilder::new().build(),

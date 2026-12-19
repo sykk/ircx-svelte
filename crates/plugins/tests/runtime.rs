@@ -6,7 +6,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use chat_plugins::{
-    Context, HostEnv, Message, MessageKind, Permission, PluginHost, Request, Status,
+    Context, HostEnv, Message, MessageKind, Permission, Place, PluginHost, Request, SERVER_BUFFER,
+    Scope, Status,
 };
 
 #[derive(Default)]
@@ -184,6 +185,103 @@ fn messages_and_outgoing_text() {
             notice: false
         }]
     );
+}
+
+#[test]
+fn a_plugin_only_acts_where_it_is_allowed() {
+    let (_dir, env, host) = host(&[
+        "messages:read",
+        "messages:send",
+        "messages:transform",
+        "irc:raw",
+    ]);
+    let only = |places: Vec<(i64, Option<&str>)>| Scope::Only {
+        places: places
+            .into_iter()
+            .map(|(network, buffer)| Place {
+                network,
+                buffer: buffer.map(str::to_owned),
+            })
+            .collect(),
+    };
+    // Set while it's off, it applies when it starts.
+    let info = host
+        .set_scope("test", only(vec![(1, Some("#TEST"))]))
+        .unwrap();
+    assert_eq!(info.scope, only(vec![(1, Some("#TEST"))]));
+    host.enable("test", all()).unwrap();
+    let at = |network: i64, buffer: &str| Context {
+        network,
+        buffer: buffer.into(),
+    };
+
+    // Messages: only from where it's allowed.
+    let mut elsewhere = ping(false);
+    elsewhere.buffer = "#other".into();
+    host.message(elsewhere);
+    host.message(ping(false));
+    // Outgoing text: only to where it's allowed (what counts is the target).
+    assert_eq!(
+        host.outgoing(here(), "#other", "my secret"),
+        Some("my secret".into())
+    );
+    assert_eq!(host.outgoing(at(1, "#other"), "#test", "my secret"), None);
+    assert_eq!(
+        env.take(),
+        [Request::Send {
+            network: 1,
+            target: "#test".into(),
+            text: "pong, alice".into(),
+            notice: false
+        }],
+        "the ping in #other wasn't seen"
+    );
+
+    // Commands: refused elsewhere, with why.
+    let refused = host
+        .command(at(1, "#other"), "say", "hi")
+        .unwrap()
+        .unwrap_err();
+    assert!(refused.contains("isn't allowed here"), "{refused}");
+    assert!(
+        host.command(at(1, SERVER_BUFFER), "say", "hi")
+            .unwrap()
+            .is_err()
+    );
+    assert!(host.command(at(2, "#test"), "say", "hi").unwrap().is_err());
+    // What it asks to send elsewhere is refused, and it's told.
+    let told = host
+        .command(here(), "tell", "#other hello")
+        .unwrap()
+        .unwrap_err();
+    assert!(told.contains("isn't allowed in #other"), "{told}");
+    host.command(here(), "tell", "#test hello")
+        .unwrap()
+        .unwrap();
+    // Raw lines: on a network it's allowed on.
+    host.command(here(), "raw", "MODE #test +t")
+        .unwrap()
+        .unwrap();
+    assert_eq!(env.take().len(), 2);
+
+    // A whole network, changed while it runs: at once, server buffer included.
+    host.set_scope("test", only(vec![(2, None)])).unwrap();
+    assert!(host.command(here(), "say", "hi").unwrap().is_err());
+    host.command(at(2, SERVER_BUFFER), "say", "hi")
+        .unwrap()
+        .unwrap();
+    host.command(at(2, "alice"), "say", "hi").unwrap().unwrap();
+
+    // Nowhere: it runs, but can't act.
+    host.set_scope("test", only(vec![])).unwrap();
+    assert!(host.command(at(2, "#x"), "say", "hi").unwrap().is_err());
+    assert_eq!(host.list()[0].status, Status::On);
+
+    host.set_scope("test", Scope::Everywhere).unwrap();
+    host.command(at(3, "#anywhere"), "say", "hi")
+        .unwrap()
+        .unwrap();
+    assert!(host.set_scope("nope", Scope::Everywhere).is_err());
 }
 
 #[test]

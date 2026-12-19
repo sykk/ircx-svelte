@@ -276,6 +276,16 @@ async fn set_plugin(
     blocking(&core, move |c| c.set_plugin(&id, on)).await
 }
 
+/// Sets where a plugin may act: everywhere, or only some conversations and networks.
+#[tauri::command]
+async fn set_plugin_scope(
+    core: State<'_, Core>,
+    id: String,
+    scope: chat_core::PluginScope,
+) -> CmdResult<chat_core::PluginInfo> {
+    blocking(&core, move |c| c.set_plugin_scope(&id, scope)).await
+}
+
 #[tauri::command]
 async fn install_plugin(core: State<'_, Core>, source: String) -> CmdResult<chat_core::PluginInfo> {
     blocking(&core, move |c| {
@@ -593,6 +603,7 @@ fn main() {
             remove_plugin,
             open_plugins_folder,
             set_notify_level,
+            set_plugin_scope,
             activity,
         ])
         .build(tauri::generate_context!())
