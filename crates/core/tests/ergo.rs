@@ -448,16 +448,20 @@ async fn monitor_and_highlight_words() {
     .await;
 
     let them = connect(&core, &friend, &[&chan], None).await;
-    wait_for(&mut events, "friend online", |e| {
-        matches!(e, CoreEvent::Presence { network, nick, online: true } if *network == me && nick.eq_ignore_ascii_case(&friend))
-    })
-    .await;
-    wait_for(
-        &mut events,
-        "friend joined",
-        |e| matches!(e, CoreEvent::Joined { network, .. } if *network == them),
-    )
-    .await;
+    // Two connections' events: the friend's join and our presence notice
+    // can arrive in either order.
+    let (mut online, mut joined) = (false, false);
+    while !(online && joined) {
+        match wait_for(&mut events, "friend online and joined", |e| {
+            matches!(e, CoreEvent::Presence { network, nick, online: true } if *network == me && nick.eq_ignore_ascii_case(&friend))
+                || matches!(e, CoreEvent::Joined { network, .. } if *network == them)
+        })
+        .await
+        {
+            CoreEvent::Presence { .. } => online = true,
+            _ => joined = true,
+        }
+    }
     assert_eq!(
         core.snapshot().await.unwrap().networks[0].online,
         std::slice::from_ref(&friend)
