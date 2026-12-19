@@ -25,6 +25,12 @@ network on it shows up on its own, kept in step as you add, change or delete the
 ircx (Settings → Networks) or anywhere else (`soju.im/bouncer-networks`).
 Tested against [Ergo](https://github.com/ergochat/ergo) and soju.
 
+**Phase 3 (customization):** themes. Settings → Appearance (laid out like ircx-old's) has
+System, Dark and Light, installed themes, an accent colour, density, timestamps, nick
+colours, IRC formatting, text size, window scale and a compact sidebar, all shown on a
+sample conversation as you change them. Themes are folders of CSS custom properties;
+see [docs/themes](docs/themes/README.md).
+
 ## Layout
 
 ```
@@ -37,6 +43,7 @@ crates/
 app/            Svelte UI (src/) + Tauri shell (src-tauri/)
 scripts/        ergo.sh, soju.sh: local test server and bouncer in Docker
 docs/adr/       Architecture decisions
+docs/themes/    How to write a theme, and an example
 ```
 
 The UI only talks to `chat-core` through a handful of Tauri commands (see
@@ -110,6 +117,5 @@ openssl req -x509 -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 
 
 ## What's next
 
-Phase 3: plugins.
-Also from ircx-old: per-conversation notification levels, away after idle, Appearance
-settings (themes).
+Phase 3, continued: the plugin host (WASM, with permissions), scripting, and a plugin SDK.
+Also from ircx-old: per-conversation notification levels, away after idle.

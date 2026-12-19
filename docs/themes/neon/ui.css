@@ -1,0 +1,5 @@
+/* Optional extra rules, added only while this theme is in use. They can't
+ * load anything: no @import or url(). */
+[data-theme='neon'] .line:hover {
+  box-shadow: inset 2px 0 var(--accent);
+}

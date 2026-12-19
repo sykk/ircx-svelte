@@ -5,7 +5,8 @@
   import RichText from './components/RichText.svelte';
   import SearchPanel from './components/SearchPanel.svelte';
   import SettingsOverlay from './components/settings/SettingsOverlay.svelte';
-  import { fold, nickColor } from './lib/irc-format.js';
+  import { fold } from './lib/irc-format.js';
+  import { applyAppearance, onSystemScheme } from './lib/theme.js';
   import {
     app,
     currentBuffer,
@@ -15,6 +16,7 @@
     isChannel,
     localLine,
     networkList,
+    nickTint,
     openSettings,
     pendingJoins,
     presence,
@@ -99,6 +101,15 @@
   onMount(async () => {
     await init();
     if (!networkList().length) openSettings('networks', { network: null });
+  });
+
+  // The look follows the Appearance settings, and the desktop's light or
+  // dark for the System theme.
+  let schemeChanged = $state(0);
+  onMount(() => onSystemScheme(() => schemeChanged++));
+  $effect(() => {
+    schemeChanged;
+    applyAppearance($state.snapshot(app.appearance), $state.snapshot(app.themes));
   });
 
   // Focus the input when switching buffers.
@@ -399,7 +410,7 @@
           onclick={() => insertNick(u.nick)}
           ondblclick={() => query(u.nick)}
         >
-          <span class="prefix">{u.prefix.slice(0, 1)}</span><span style:color={nickColor(u.nick)}>{u.nick}</span>
+          <span class="prefix">{u.prefix.slice(0, 1)}</span><span style:color={nickTint(u.nick)}>{u.nick}</span>
         </button>
       {/each}
     </aside>
@@ -413,7 +424,7 @@
 <style>
   .layout {
     display: grid;
-    grid-template-columns: 230px 1fr auto;
+    grid-template-columns: var(--sidebar-width) 1fr auto;
     height: 100%;
   }
 
