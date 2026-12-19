@@ -135,6 +135,16 @@
     </section>
 
     <section class="group">
+      <h3>Typing</h3>
+      <CheckField
+        label="Let people see when you're typing"
+        hint="People whose client shows it see “… is typing” while you write to them. You still see them typing either way."
+        checked={s.sendTyping}
+        onchange={(sendTyping) => save({ sendTyping })}
+      />
+    </section>
+
+    <section class="group">
       <h3>When you close the window</h3>
       <CheckField
         label="Keep ircx running in the tray"

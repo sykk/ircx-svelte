@@ -18,7 +18,7 @@ use std::time::Duration;
 
 pub use chat_store::{BufferInfo, StoredMessage};
 use chat_store::{NewMessage, NewReaction, Store, StoreError};
-pub use events::{CoreEvent, Line, LineKind, NetworkId, SERVER_BUFFER, Status, User};
+pub use events::{CoreEvent, Line, LineKind, NetworkId, SERVER_BUFFER, Status, TypingState, User};
 use irc_client::proto::casemap::CaseMapping;
 use irc_client::proto::{Message, format, split};
 use irc_client::{Client, Config, Event, Sasl};
@@ -98,6 +98,8 @@ pub struct NetworkSnapshot {
     pub replies: bool,
     /// The connection lets us react to messages (`+draft/react`).
     pub reactions: bool,
+    /// The connection carries typing notifications (`+typing`).
+    pub typing: bool,
 }
 
 struct Net {
@@ -113,6 +115,7 @@ struct Net {
     /// Replies and reactions get through (see `CoreEvent::Features`).
     replies: bool,
     reactions: bool,
+    typing: bool,
     client: Option<Client>,
     /// Set while a connection task runs; cancelling stops reconnects.
     cancel: Option<CancellationToken>,
@@ -307,8 +310,8 @@ impl Core {
         let mut networks = Vec::new();
         for id in ids {
             let info = self.info(id).await?;
-            let (status, nick, server_name, joined, online, replies, reactions) =
-                self.with_net(id, |n| {
+            let (status, nick, server_name, joined, online, replies, reactions, typing) = self
+                .with_net(id, |n| {
                     (
                         n.status.clone(),
                         n.nick.clone(),
@@ -317,6 +320,7 @@ impl Core {
                         n.online.clone(),
                         n.replies,
                         n.reactions,
+                        n.typing,
                     )
                 })?;
             networks.push(NetworkSnapshot {
@@ -328,6 +332,7 @@ impl Core {
                 online,
                 replies,
                 reactions,
+                typing,
             });
         }
         let store = self.inner.store.clone();
@@ -604,6 +609,7 @@ impl Core {
                         n.read_markers = false;
                         n.replies = false;
                         n.reactions = false;
+                        n.typing = false;
                     });
                 }
                 Err(irc_client::Error::UntrustedCert {
@@ -749,10 +755,14 @@ impl Core {
             }
             CoreEvent::Nick { nick, .. } => n.nick = Some(nick.clone()),
             CoreEvent::Features {
-                replies, reactions, ..
+                replies,
+                reactions,
+                typing,
+                ..
             } => {
                 n.replies = *replies;
                 n.reactions = *reactions;
+                n.typing = *typing;
             }
             CoreEvent::NetworkName { name, .. } => n.server_name = Some(name.clone()),
             CoreEvent::Joined { channel, .. } => {
@@ -1022,6 +1032,27 @@ impl Core {
         Ok(())
     }
 
+    /// Tells `buffer` whether we're typing (`+typing`). Does nothing when
+    /// the user turned typing notifications off, the server doesn't carry
+    /// them, or we're not connected: it's a courtesy, never an error.
+    /// The UI paces it (at most one `Active` per 3 seconds).
+    pub fn typing(&self, id: NetworkId, buffer: &str, state: TypingState) -> Result<()> {
+        if !self.inner.app.lock().unwrap().send_typing
+            || buffer == SERVER_BUFFER
+            || buffer.is_empty()
+        {
+            return Ok(());
+        }
+        let (client, typing) = self.with_net(id, |n| (n.client.clone(), n.typing))?;
+        if let (Some(client), true) = (client, typing) {
+            let _ = client.send(
+                Message::new("TAGMSG", [buffer])
+                    .with_tag("+typing", Some(state.as_str().to_owned())),
+            );
+        }
+        Ok(())
+    }
+
     /// Reacts to the message with msgid `msgid` in `buffer` with an emoji,
     /// or takes the reaction back. Shown once the server echoes it.
     pub fn react(
@@ -1182,6 +1213,7 @@ impl Net {
             read_markers: false,
             replies: false,
             reactions: false,
+            typing: false,
             client: None,
             cancel: None,
         }

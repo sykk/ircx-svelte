@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 use chat_core::{
     AppSettings, Core, CoreEvent, NetworkForm, NetworkId, NetworkInfo, Snapshot, Status,
-    StoredMessage,
+    StoredMessage, TypingState,
 };
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
 use tauri_plugin_notification::NotificationExt;
@@ -68,6 +68,16 @@ async fn send_input(
 ) -> CmdResult<()> {
     core.input_reply(network, &buffer, &text, reply_to.as_deref())
         .map_err(err)
+}
+
+#[tauri::command]
+async fn typing(
+    core: State<'_, Core>,
+    network: NetworkId,
+    buffer: String,
+    state: TypingState,
+) -> CmdResult<()> {
+    core.typing(network, &buffer, state).map_err(err)
 }
 
 #[tauri::command]
@@ -384,6 +394,7 @@ fn main() {
             trust_certificate,
             mark_read,
             react,
+            typing,
             set_watched,
             app_settings,
             set_app_settings,

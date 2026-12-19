@@ -40,6 +40,51 @@
     replyTo && net && buf && replyTo.network === net.id && replyTo.key === buf.key && net.replies ? replyTo : null,
   );
 
+  // ---- typing notifications (IRCv3 +typing) ----
+  const TYPING_EVERY = 3_000; // at most one "active" per 3s
+  const TYPING_PAUSE = 5_000; // quiet this long: "paused"
+  /** What we last told a buffer: { network, buffer, state, at }. */
+  let told = null;
+  let pauseTimer;
+
+  function tell(state) {
+    clearTimeout(pauseTimer);
+    if (!told) return;
+    invoke('typing', { network: told.network, buffer: told.buffer, state }).catch(() => {});
+    if (state === 'done') told = null;
+    else told = { ...told, state, at: Date.now() };
+  }
+
+  function onTyping() {
+    if (!net?.typing || !buf || buf.name === SERVER_BUFFER) return;
+    const composing = input.trim() && !input.startsWith('/');
+    if (!composing) {
+      if (told) tell('done');
+      return;
+    }
+    if (told && (told.network !== net.id || told.buffer !== buf.name)) tell('done');
+    if (!told || told.state !== 'active' || Date.now() - told.at >= TYPING_EVERY) {
+      told = { network: net.id, buffer: buf.name, state: null, at: 0 };
+      tell('active');
+    }
+    clearTimeout(pauseTimer);
+    pauseTimer = setTimeout(() => tell('paused'), TYPING_PAUSE);
+  }
+
+  // Leaving a conversation mid-sentence: tell it we've stopped.
+  $effect(() => {
+    const here = net && buf ? `${net.id}/${buf.name}` : null;
+    if (told && `${told.network}/${told.buffer}` !== here) tell('done');
+  });
+
+  const typingNow = $derived(Object.entries(buf?.typing ?? {}).filter(([, s]) => s === 'active').map(([n]) => n));
+  function typingText(nicks) {
+    if (nicks.length === 1) return `${nicks[0]} is typing…`;
+    if (nicks.length === 2) return `${nicks[0]} and ${nicks[1]} are typing…`;
+    if (nicks.length === 3) return `${nicks[0]}, ${nicks[1]} and ${nicks[2]} are typing…`;
+    return 'Several people are typing…';
+  }
+
   function startReply(line) {
     replyTo = { network: net.id, key: buf.key, msgid: line.msgid, nick: line.nick, text: line.text };
     inputEl?.focus();
@@ -100,6 +145,9 @@
     history = history.slice(0, 100);
     historyPos = -1;
     input = '';
+    // Sending a message ends typing on its own; nothing more to tell.
+    clearTimeout(pauseTimer);
+    told = null;
     const parent = text.startsWith('/') && !/^\/me\s/i.test(text) ? null : replying?.msgid;
     replyTo = null;
     const join = /^\/(?:join|j)\s+(\S+)/i.exec(text);
@@ -299,6 +347,7 @@
       {#if confirmLines}
         <div class="confirm">This will send {confirmLines} lines to {buf.name}. Press Enter again to send, or Esc to cancel.</div>
       {/if}
+      <div class="typing" aria-live="polite">{typingNow.length ? typingText(typingNow) : ''}</div>
       {#if replying}
         <div class="replying">
           <span>Replying to <strong>{replying.nick}</strong>: <span class="replying-text">{replying.text}</span></span>
@@ -310,6 +359,7 @@
           bind:this={inputEl}
           bind:value={input}
           onkeydown={onInputKeydown}
+          oninput={onTyping}
           rows="1"
           placeholder={buf.name === SERVER_BUFFER ? 'Type /join #channel or another /command' : `Message ${buf.name}`}
           autocomplete="off"
@@ -576,6 +626,16 @@
   .me {
     color: var(--fg-faint);
     font-size: 12px;
+  }
+  .typing {
+    min-height: 18px;
+    padding: 0 16px;
+    color: var(--fg-faint);
+    font-size: 12px;
+    font-style: italic;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .replying {
     display: flex;

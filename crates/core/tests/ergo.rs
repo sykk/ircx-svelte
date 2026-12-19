@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use chat_core::{
     Core, CoreEvent, LineKind, NetworkForm, NetworkId, NetworkSettings, SERVER_BUFFER, Status,
+    TypingState,
 };
 use tokio::sync::broadcast::Receiver;
 
@@ -837,6 +838,85 @@ async fn replies_and_reactions() {
     assert_eq!(got, ["👍"], "the pizza was taken back");
     let answer = backlog.iter().find(|m| m.text == "yes!").unwrap();
     assert_eq!(answer.reply_to.as_deref(), Some(parent.as_str()));
+    for n in [a, b] {
+        core.disconnect(n, None).unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs a local Ergo server (scripts/ergo.sh)"]
+async fn typing_notifications() {
+    let id = unique();
+    let chan = format!("#ty-{id}");
+    let core = Core::in_memory();
+    let mut events = core.subscribe();
+
+    let a = connect(&core, &format!("tya{id}"), &[&chan], None).await;
+    wait_for(
+        &mut events,
+        "a joined",
+        |e| matches!(e, CoreEvent::Joined { network, .. } if *network == a),
+    )
+    .await;
+    let b = connect(&core, &format!("tyb{id}"), &[&chan], None).await;
+    wait_for(
+        &mut events,
+        "b joined",
+        |e| matches!(e, CoreEvent::Joined { network, .. } if *network == b),
+    )
+    .await;
+    assert!(
+        core.snapshot()
+            .await
+            .unwrap()
+            .networks
+            .iter()
+            .all(|n| n.typing)
+    );
+
+    let typing_on_b = |want: TypingState| {
+        let chan = chan.clone();
+        move |e: &CoreEvent| {
+            matches!(e, CoreEvent::Typing { network, state, nick, buffer }
+                if *network == b && *state == want && nick.starts_with("tya") && buffer.eq_ignore_ascii_case(&chan))
+        }
+    };
+    core.typing(a, &chan, TypingState::Active).unwrap();
+    wait_for(
+        &mut events,
+        "b sees a typing",
+        typing_on_b(TypingState::Active),
+    )
+    .await;
+    core.typing(a, &chan, TypingState::Done).unwrap();
+    wait_for(&mut events, "b sees a stop", typing_on_b(TypingState::Done)).await;
+
+    // In a private chat, it shows in the conversation with the typist.
+    let b_nick = format!("tyb{id}");
+    core.typing(a, &b_nick, TypingState::Paused).unwrap();
+    wait_for(&mut events, "private typing", |e| {
+        matches!(e, CoreEvent::Typing { network, buffer, state: TypingState::Paused, .. } if *network == b && buffer.starts_with("tya"))
+    })
+    .await;
+
+    // With the setting off, nothing is sent: the next thing b gets from a
+    // is the message itself.
+    core.set_app_settings(chat_core::AppSettings {
+        send_typing: false,
+        ..core.app_settings()
+    })
+    .unwrap();
+    core.typing(a, &chan, TypingState::Active).unwrap();
+    core.input(a, &chan, "no peeking").unwrap();
+    let next = wait_for(&mut events, "b gets the message", |e| {
+        matches!(e, CoreEvent::Typing { network, .. } if *network == b)
+            || matches!(e, CoreEvent::Line(l) if l.network == b && l.text == "no peeking")
+    })
+    .await;
+    assert!(
+        matches!(next, CoreEvent::Line(_)),
+        "typing was sent with the setting off: {next:?}"
+    );
     for n in [a, b] {
         core.disconnect(n, None).unwrap();
     }

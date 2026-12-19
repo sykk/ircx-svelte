@@ -104,6 +104,8 @@ pub struct AppSettings {
     pub quiet_hours: Option<QuietHours>,
     /// With a tray icon, closing the window keeps ircx running there.
     pub close_to_tray: bool,
+    /// Let people see when you're typing to them (IRCv3 `+typing`).
+    pub send_typing: bool,
 }
 
 impl Default for AppSettings {
@@ -116,6 +118,7 @@ impl Default for AppSettings {
             notify_watched_online: true,
             quiet_hours: None,
             close_to_tray: true,
+            send_typing: true,
         }
     }
 }
