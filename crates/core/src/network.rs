@@ -7,7 +7,7 @@ use irc_client::Event;
 use irc_client::proto::{Message, Source, format, isupport::ISupport, modes};
 
 use crate::events::{
-    CoreEvent, Line, LineKind, NetworkId, SERVER_BUFFER, Status, TypingState, User,
+    CoreEvent, Line, LineKind, MultilineLimits, NetworkId, SERVER_BUFFER, Status, TypingState, User,
 };
 
 /// Token we put in our automatic WHOX queries so we can recognise the replies.
@@ -39,7 +39,7 @@ pub(crate) struct NetworkState {
     monitor: Vec<String>,
     monitor_sent: bool,
     /// Open `BATCH`es: reference tag -> batch type.
-    batches: HashMap<String, String>,
+    batches: HashMap<String, Batch>,
     /// msgids seen on this connection, so history doesn't repeat live lines.
     seen: HashSet<String>,
     /// Newest known message per buffer key: where chat history resumes.
@@ -56,7 +56,24 @@ pub(crate) struct NetworkState {
     message_tags: bool,
     /// `draft/message-redaction` is enabled.
     redaction: bool,
+    /// `draft/multiline` is enabled, with these limits.
+    multiline: Option<MultilineLimits>,
+    /// Its value from CAP LS, kept until the cap is enabled.
+    multiline_offer: Option<MultilineLimits>,
 }
+
+/// An open BATCH. Multiline batches collect their messages until they close.
+#[derive(Debug)]
+struct Batch {
+    kind: String,
+    /// The opening BATCH message (its tags carry msgid, time, reply…).
+    open: Message,
+    lines: Vec<Message>,
+}
+
+/// Most lines kept for one incoming multiline batch (servers enforce their
+/// own, smaller limit; this only bounds memory).
+const MULTILINE_KEEP: usize = 1000;
 
 /// Where to resume a buffer's chat history from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,6 +110,8 @@ impl NetworkState {
             replaying: false,
             message_tags: false,
             redaction: false,
+            multiline: None,
+            multiline_offer: None,
         }
     }
 
@@ -234,6 +253,13 @@ impl NetworkState {
                 network: self.id,
                 name,
             }),
+            Event::CapValues(values) => {
+                for (name, value) in values {
+                    if name == "draft/multiline" {
+                        self.multiline_offer = MultilineLimits::parse(&value);
+                    }
+                }
+            }
             Event::CapsEnabled(caps) => {
                 if caps.iter().any(|c| c == "message-tags") {
                     self.message_tags = true;
@@ -241,10 +267,13 @@ impl NetworkState {
                 if caps.iter().any(|c| c == "draft/message-redaction") {
                     self.redaction = true;
                 }
-                if caps
-                    .iter()
-                    .any(|c| c == "message-tags" || c == "draft/message-redaction")
-                {
+                if caps.iter().any(|c| c == "draft/multiline") {
+                    // No usable limits: don't send batches (still receive them).
+                    self.multiline = self.multiline_offer;
+                }
+                if caps.iter().any(|c| {
+                    c == "message-tags" || c == "draft/message-redaction" || c == "draft/multiline"
+                }) {
                     out.push(self.features());
                 }
                 if caps
@@ -265,10 +294,12 @@ impl NetworkState {
                 if caps.iter().any(|c| c == "draft/message-redaction") {
                     self.redaction = false;
                 }
-                if caps
-                    .iter()
-                    .any(|c| c == "message-tags" || c == "draft/message-redaction")
-                {
+                if caps.iter().any(|c| c == "draft/multiline") {
+                    self.multiline = None;
+                }
+                if caps.iter().any(|c| {
+                    c == "message-tags" || c == "draft/message-redaction" || c == "draft/multiline"
+                }) {
                     out.push(self.features());
                 }
                 if caps
@@ -322,11 +353,28 @@ impl NetworkState {
     }
 
     fn on_message(&mut self, msg: Message, out: &mut Vec<CoreEvent>) {
+        // Batches open and close whatever they're in (a multiline message
+        // can sit inside a chat history batch).
+        if msg.command == "BATCH" {
+            self.on_batch(msg, out);
+            return;
+        }
+        // A line of an open multiline message: kept until the batch closes.
+        if let Some(batch) = msg.tags.get("batch").and_then(|r| self.batches.get_mut(r))
+            && batch.kind == "draft/multiline"
+        {
+            if matches!(msg.command.as_str(), "PRIVMSG" | "NOTICE")
+                && batch.lines.len() < MULTILINE_KEEP
+            {
+                batch.lines.push(msg);
+            }
+            return;
+        }
         self.replaying = msg
             .tags
             .get("batch")
             .and_then(|r| self.batches.get(r))
-            .is_some_and(|t| t == "chathistory" || t == "draft/chathistory");
+            .is_some_and(|b| b.kind == "chathistory" || b.kind == "draft/chathistory");
         let is_chat = matches!(
             msg.command.as_str(),
             "PRIVMSG" | "NOTICE" | "TAGMSG" | "REDACT"
@@ -695,15 +743,6 @@ impl NetworkState {
                     ),
                 ));
             }
-            "BATCH" => {
-                let Some(r) = p(0) else { return };
-                if let Some(r) = r.strip_prefix('+') {
-                    self.batches
-                        .insert(r.to_owned(), p(1).unwrap_or("").to_owned());
-                } else if let Some(r) = r.strip_prefix('-') {
-                    self.batches.remove(r);
-                }
-            }
             // MARKREAD <target> <timestamp=… | *>: how far we've read, synced
             // across our clients. "*" means the server has no marker.
             "MARKREAD" => {
@@ -760,6 +799,59 @@ impl NetworkState {
         }
     }
 
+    /// BATCH +ref <type> [params…] / BATCH -ref. A closing multiline batch
+    /// becomes one message: its lines joined with line breaks, except
+    /// lines tagged `draft/multiline-concat`, which continue the one before.
+    fn on_batch(&mut self, msg: Message, out: &mut Vec<CoreEvent>) {
+        let Some(r) = msg.param(0) else { return };
+        if let Some(r) = r.strip_prefix('+') {
+            let kind = msg.param(1).unwrap_or("").to_owned();
+            self.batches.insert(
+                r.to_owned(),
+                Batch {
+                    kind,
+                    open: msg.clone(),
+                    lines: Vec::new(),
+                },
+            );
+            return;
+        }
+        let Some(r) = r.strip_prefix('-') else { return };
+        let Some(batch) = self.batches.remove(r) else {
+            return;
+        };
+        if batch.kind != "draft/multiline" {
+            return;
+        }
+        let Some(first) = batch.lines.first() else {
+            return;
+        };
+        let target = batch
+            .open
+            .param(2)
+            .or_else(|| first.param(0))
+            .unwrap_or("")
+            .to_owned();
+        let mut text = String::new();
+        for (i, line) in batch.lines.iter().enumerate() {
+            if i > 0 && !line.tags.contains("draft/multiline-concat") {
+                text.push('\n');
+            }
+            text.push_str(line.param(1).unwrap_or(""));
+        }
+        // The batch's own tags (msgid, time, reply, outer batch) describe the
+        // whole message; the first line fills in anything it lacks.
+        let mut whole = Message::new(first.command.clone(), [target, text]);
+        whole.source = batch.open.source.clone().or_else(|| first.source.clone());
+        whole.tags = batch.open.tags.clone();
+        for (k, v) in first.tags.iter() {
+            if k != "batch" && !whole.tags.contains(k) {
+                whole.tags.insert(k, v.map(str::to_owned));
+            }
+        }
+        self.on_message(whole, out);
+    }
+
     /// Whether a client-only tag (without its `+`) gets through: needs
     /// `message-tags`, and the server mustn't deny it with CLIENTTAGDENY
     /// (`*` denies all, `-tag` exempts one).
@@ -789,6 +881,8 @@ impl NetworkState {
             reactions: self.client_tag_allowed("draft/react"),
             typing: self.client_tag_allowed("typing"),
             redaction: self.redaction,
+            // Batches carry our reply tag and are echoed with tags.
+            multiline: self.multiline.filter(|_| self.message_tags),
         }
     }
 
@@ -1398,6 +1492,93 @@ mod tests {
             feed(&mut s, "@+draft/react=👍 :bob!b@h TAGMSG #rust").is_empty(),
             "needs a message to react to"
         );
+    }
+
+    #[test]
+    fn multiline_limits() {
+        let l = MultilineLimits::parse("max-bytes=4096,max-lines=100").unwrap();
+        assert_eq!((l.max_bytes, l.max_lines), (4096, 100));
+        assert_eq!(
+            MultilineLimits::parse("max-bytes=40").unwrap().max_lines,
+            40
+        );
+        assert!(
+            MultilineLimits::parse("max-lines=5").is_none(),
+            "max-bytes is required"
+        );
+        assert!(MultilineLimits::parse("max-bytes=0").is_none());
+
+        let mut s = NetworkState::new(NetworkId(1), "me".into());
+        s.handle(Event::CapValues(vec![(
+            "draft/multiline".into(),
+            "max-bytes=4096,max-lines=100".into(),
+        )]));
+        let ev = s.handle(Event::CapsEnabled(vec![
+            "draft/multiline".into(),
+            "message-tags".into(),
+        ]));
+        assert!(ev.iter().any(
+            |e| matches!(e, CoreEvent::Features { multiline: Some(l), .. } if l.max_lines == 100)
+        ));
+    }
+
+    #[test]
+    fn multiline_batches_become_one_message() {
+        let mut s = NetworkState::new(NetworkId(1), "me".into());
+        assert!(feed(&mut s, "@msgid=ml1;time=2026-12-18T20:00:00.000Z;+draft/reply=p1 :bob!b@h BATCH +m draft/multiline #rust").is_empty());
+        assert!(feed(&mut s, "@batch=m :bob!b@h PRIVMSG #rust :first line").is_empty());
+        assert!(feed(&mut s, "@batch=m :bob!b@h PRIVMSG #rust :").is_empty());
+        assert!(
+            feed(
+                &mut s,
+                "@batch=m :bob!b@h PRIVMSG #rust :a long line that was "
+            )
+            .is_empty()
+        );
+        assert!(
+            feed(
+                &mut s,
+                "@batch=m;draft/multiline-concat :bob!b@h PRIVMSG #rust :split in two, me"
+            )
+            .is_empty()
+        );
+        let ev = feed(&mut s, ":bob!b@h BATCH -m");
+        let l = first_line(&ev);
+        assert_eq!(
+            l.text,
+            "first line\n\na long line that was split in two, me"
+        );
+        assert_eq!(
+            (l.buffer.as_str(), l.nick.as_deref()),
+            ("#rust", Some("bob"))
+        );
+        assert_eq!(l.msgid.as_deref(), Some("ml1"));
+        assert_eq!(l.reply_to.as_deref(), Some("p1"));
+        assert_eq!(l.time, 1_797_624_000_000);
+        assert!(l.highlight, "a mention anywhere in it counts");
+        // The same msgid again (say, from history) isn't shown twice.
+        feed(&mut s, "@msgid=ml1 :bob!b@h BATCH +n draft/multiline #rust");
+        feed(&mut s, "@batch=n :bob!b@h PRIVMSG #rust :first line");
+        assert!(feed(&mut s, ":bob!b@h BATCH -n").is_empty());
+
+        // Inside chat history, it's history.
+        s.handle(Event::CapsEnabled(vec![
+            "draft/chathistory".into(),
+            "batch".into(),
+        ]));
+        feed(&mut s, ":srv BATCH +h chathistory #rust");
+        feed(
+            &mut s,
+            "@batch=h;msgid=ml2 :carol!c@h BATCH +x draft/multiline #rust",
+        );
+        feed(&mut s, "@batch=x :carol!c@h PRIVMSG #rust :one");
+        feed(&mut s, "@batch=x :carol!c@h PRIVMSG #rust :two");
+        let ev = feed(&mut s, "@batch=h :carol!c@h BATCH -x");
+        assert!(first_line(&ev).history && first_line(&ev).text == "one\ntwo");
+        feed(&mut s, ":srv BATCH -h");
+        // An empty batch shows nothing.
+        feed(&mut s, ":bob!b@h BATCH +e draft/multiline #rust");
+        assert!(feed(&mut s, ":bob!b@h BATCH -e").is_empty());
     }
 
     #[test]

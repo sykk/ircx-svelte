@@ -17,7 +17,9 @@ click a reaction to add or take back yours (IRCv3 `+draft/reply`, `+draft/react`
 "alice is typing…" above the input, and others see yours unless you turn it off in Settings
 (IRCv3 `+typing`). Deleting messages: your own, or anyone's in a channel you
 operate; the text is gone from the screen, the local store and search (IRCv3
-`draft/message-redaction`).
+`draft/message-redaction`). Multi-line messages: Shift+Enter lines and long
+lines go as one message and arrive whole (IRCv3 `draft/multiline`); elsewhere they're
+split as before.
 Tested against [Ergo](https://github.com/ergochat/ergo).
 
 ## Layout
@@ -92,7 +94,7 @@ openssl req -x509 -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 
 
 ## What's next
 
-Phase 2, next: multiline, soju; older
+Phase 2, next: soju; older
 server history when scrolling past what's stored locally.
 Also from ircx-old: per-conversation notification levels, away after idle, Appearance
 settings (themes).

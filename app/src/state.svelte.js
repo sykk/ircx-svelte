@@ -64,6 +64,8 @@ function ensureNetwork(info) {
       reactions: false,
       typing: false,
       redaction: false,
+      /** { maxBytes, maxLines } when several lines can go as one message. */
+      multiline: null,
     };
     ensureBuffer(info.id, SERVER_BUFFER);
   } else {
@@ -284,6 +286,7 @@ export function applyEvent(ev) {
         n.reactions = false;
         n.typing = false;
         n.redaction = false;
+        n.multiline = null;
         for (const b of Object.values(n.buffers)) {
           b.typing = {};
           b.joined = false;
@@ -299,6 +302,7 @@ export function applyEvent(ev) {
       n.reactions = ev.reactions;
       n.typing = ev.typing;
       n.redaction = ev.redaction;
+      n.multiline = ev.multiline ?? null;
       break;
     }
     case 'redacted': {
@@ -444,6 +448,7 @@ export async function init() {
       n.reactions = net.reactions ?? false;
       n.typing = net.typing ?? false;
       n.redaction = net.redaction ?? false;
+      n.multiline = net.multiline ?? null;
       for (const ch of net.joined) ensureBuffer(n.id, ch).joined = true;
     }
     for (const info of snap.buffers) {

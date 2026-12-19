@@ -63,6 +63,7 @@ pub const SUPPORTED: &[&str] = &[
     // as messages from a "HistServ" bot.
     "draft/event-playback",
     "draft/message-redaction",
+    "draft/multiline",
     "draft/read-marker",
     "echo-message",
     "extended-join",

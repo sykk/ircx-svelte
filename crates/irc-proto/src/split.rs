@@ -17,8 +17,20 @@ pub fn text_budget(command: &str, nick: &str, target: &str) -> usize {
 }
 
 /// Splits `text` into pieces of at most `max_bytes`, breaking at spaces when
-/// possible and never inside a UTF-8 character.
+/// possible and never inside a UTF-8 character. The space at a break is
+/// dropped: each piece is sent as its own message.
 pub fn split_text(text: &str, max_bytes: usize) -> Vec<String> {
+    split(text, max_bytes, false)
+}
+
+/// Like [`split_text`], but losing nothing: the space at a break stays at
+/// the end of its piece, so the pieces joined give back `text` exactly
+/// (for multiline continuations, which the receiver joins as-is).
+pub fn split_text_exact(text: &str, max_bytes: usize) -> Vec<String> {
+    split(text, max_bytes, true)
+}
+
+fn split(text: &str, max_bytes: usize, keep_spaces: bool) -> Vec<String> {
     let max_bytes = max_bytes.max(4); // room for any single char
     let mut pieces = Vec::new();
     let mut rest = text;
@@ -29,6 +41,9 @@ pub fn split_text(text: &str, max_bytes: usize) -> Vec<String> {
         }
         // Prefer the last space in the window, if it isn't too early.
         let (piece, next) = match rest[..cut].rfind(' ') {
+            Some(space) if space >= cut / 2 && keep_spaces => {
+                (&rest[..space + 1], &rest[space + 1..])
+            }
             Some(space) if space >= cut / 2 => (&rest[..space], &rest[space + 1..]),
             _ => (&rest[..cut], &rest[cut..]),
         };
@@ -53,6 +68,23 @@ mod tests {
     #[test]
     fn breaks_at_spaces() {
         assert_eq!(split_text("aaa bbb ccc ddd", 8), ["aaa bbb", "ccc ddd"]);
+    }
+
+    #[test]
+    fn exact_split_keeps_every_byte() {
+        let text = "aaa bbb ccc ddd éé  x";
+        for max in 4..text.len() {
+            let pieces = split_text_exact(text, max);
+            assert_eq!(pieces.concat(), text, "max {max}");
+            assert!(
+                pieces.iter().all(|p| p.len() <= max.max(4)),
+                "max {max}: {pieces:?}"
+            );
+        }
+        assert_eq!(
+            split_text_exact("aaa bbb ccc ddd", 8),
+            ["aaa bbb ", "ccc ddd"]
+        );
     }
 
     #[test]
