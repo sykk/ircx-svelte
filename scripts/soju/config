@@ -1,0 +1,5 @@
+# Plaintext on 127.0.0.1:6668, in front of the local Ergo (scripts/ergo.sh).
+listen irc+insecure://127.0.0.1:6668
+listen unix+admin:///var/lib/soju/admin.sock
+hostname soju.test
+db sqlite3 /var/lib/soju/soju.db

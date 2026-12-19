@@ -271,3 +271,53 @@ async fn sts_policy_on_plaintext_requests_upgrade() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn binds_a_bouncer_network_after_logging_in() {
+    let mut config = Config::new("test", 6667, false, "alice");
+    config.sasl = Some(Sasl {
+        username: "alice".into(),
+        password: "hunter2".into(),
+    });
+    config.bouncer_network = Some("42".into());
+    let (_client, _events, mut server) = start(config);
+    server.expect("CAP").await;
+    server.expect("NICK").await;
+    server.expect("USER").await;
+    server
+        .send(":srv CAP * LS :sasl=PLAIN soju.im/bouncer-networks soju.im/bouncer-networks-notify")
+        .await;
+    let req = server.expect("CAP").await;
+    assert_eq!(
+        req.params,
+        [
+            "REQ",
+            "sasl soju.im/bouncer-networks soju.im/bouncer-networks-notify"
+        ]
+    );
+    server
+        .send(":srv CAP alice ACK :sasl soju.im/bouncer-networks soju.im/bouncer-networks-notify")
+        .await;
+    server.expect("AUTHENTICATE").await;
+    server.send("AUTHENTICATE +").await;
+    server.expect("AUTHENTICATE").await;
+    server
+        .send(":srv 903 alice :SASL authentication successful")
+        .await;
+    assert_eq!(server.expect("BOUNCER").await.params, ["BIND", "42"]);
+    assert_eq!(server.expect("CAP").await.params, ["END"]);
+}
+
+#[tokio::test]
+async fn no_bind_without_the_bouncer_cap() {
+    let mut config = Config::new("test", 6667, false, "alice");
+    config.bouncer_network = Some("42".into());
+    let (_client, _events, mut server) = start(config);
+    server.expect("CAP").await;
+    server.expect("NICK").await;
+    server.expect("USER").await;
+    server.send(":srv CAP * LS :server-time").await;
+    server.expect("CAP").await; // REQ server-time
+    server.send(":srv CAP alice ACK :server-time").await;
+    assert_eq!(server.expect("CAP").await.params, ["END"]);
+}

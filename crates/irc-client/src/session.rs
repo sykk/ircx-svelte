@@ -587,6 +587,12 @@ impl Session {
     fn end_cap(&mut self, out: &mut Vec<Message>) {
         if self.negotiating {
             self.negotiating = false;
+            // A bouncer network is chosen after logging in, before CAP END.
+            if let Some(id) = &self.config.bouncer_network
+                && self.enabled.contains("soju.im/bouncer-networks")
+            {
+                out.push(Message::new("BOUNCER", ["BIND".to_owned(), id.clone()]));
+            }
             out.push(Message::new("CAP", ["END"]));
         }
     }

@@ -278,6 +278,14 @@
   }
 
   const label = (name) => (name === SERVER_BUFFER ? 'Server' : name);
+
+  /** The server a network talks to (for a bouncer network, the bouncer's). */
+  function serverTitle(n) {
+    const link = n.info.settings.bouncer;
+    if (!link) return `${n.info.settings.host}:${n.info.settings.port}`;
+    const via = app.networks[link.account];
+    return `${link.attrs.host ?? '?'}${link.attrs.port ? `:${link.attrs.port}` : ''} via ${via ? displayName(via) : 'bouncer'}`;
+  }
 </script>
 
 <svelte:window onkeydown={onWindowKeydown} />
@@ -287,7 +295,7 @@
     {#each networkList() as n (n.id)}
       <div class="network">
         <span class="dot {n.status.state}" title={statusText(n) || 'Connected'}></span>
-        <span class="network-name" title={`${n.info.settings.host}:${n.info.settings.port}`}>{displayName(n)}</span>
+        <span class="network-name" title={serverTitle(n)}>{displayName(n)}</span>
         <button class="icon" title={n.status.state === 'disconnected' ? 'Connect' : 'Disconnect'} onclick={() => toggleConnection(n)}>
           {n.status.state === 'disconnected' ? '▶' : '⏻'}
         </button>

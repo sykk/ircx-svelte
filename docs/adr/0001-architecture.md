@@ -15,8 +15,10 @@ It's a solo project for now, but may take contributors later.
   (networks, state, commands, events).
 - **Tauri + Svelte** for the UI. The UI talks to the core only through three commands and
   one serialized event stream, so the core stays testable and could run headless later.
-- **No built-in bouncer.** People who want to stay connected use soju; supporting its
-  extensions is planned for Phase 2.
+- **No built-in bouncer.** People who want to stay connected use soju. Its
+  `bouncer-networks` extension lives in the core (`crates/core/src/bouncer.rs`), not a
+  plugin: it has to act during login (`BOUNCER BIND`) and create networks, which the
+  planned plugin hooks (core events) can't.
 - **Call media will run in Rust** (LiveKit SDK or webrtc-rs), not the webview, because
   WebKitGTK's WebRTC support on Linux is unreliable. A spike will check how to show
   video frames in the UI before Phase 4.

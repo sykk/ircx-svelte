@@ -1,6 +1,10 @@
 //! Saved network settings. Passwords are not stored here; see [`crate::secrets`].
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
+
+use crate::NetworkId;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -35,6 +39,25 @@ pub struct NetworkSettings {
     /// Nicks to watch with MONITOR (online/offline notices).
     #[serde(default)]
     pub monitor: Vec<String>,
+    /// Set on a network a soju bouncer provides. It connects with its
+    /// account's server and login, bound to this network.
+    #[serde(default)]
+    pub bouncer: Option<BouncerLink>,
+}
+
+/// A network on a soju bouncer account (`soju.im/bouncer-networks`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BouncerLink {
+    /// The bouncer account: the network whose server and login this uses.
+    pub account: NetworkId,
+    /// The network's id on the bouncer.
+    pub netid: String,
+    /// What the bouncer last said about it: name, host, port, tls,
+    /// nickname, realname, state (connected, connecting, disconnected),
+    /// error. Never the password.
+    #[serde(default)]
+    pub attrs: BTreeMap<String, String>,
 }
 
 fn yes() -> bool {
@@ -58,6 +81,7 @@ impl NetworkSettings {
             autoconnect: true,
             channels: Vec::new(),
             monitor: Vec::new(),
+            bouncer: None,
         }
     }
 

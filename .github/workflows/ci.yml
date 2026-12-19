@@ -9,9 +9,11 @@ jobs:
         image: ghcr.io/ergochat/ergo:stable
         # 6697 is TLS with a self-signed certificate (pinning and CertFP tests).
         ports: ["6667:6667", "6697:6697"]
-        # Same settings as scripts/ergo.sh: allow deleting your own messages.
+        # Same settings as scripts/ergo.sh: allow deleting your own messages,
+        # no per-IP connection limits.
         env:
           ERGO__HISTORY__RETENTION__ALLOW_INDIVIDUAL_DELETE: "true"
+          ERGO__SERVER__IP_LIMITS: "{count: false, throttle: false}"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -23,3 +25,7 @@ jobs:
       - run: cargo test
       - name: Conformance tests against Ergo
         run: cargo test -p chat-core --test ergo -- --ignored --test-threads=1
+      - name: Start soju in front of Ergo
+        run: scripts/soju.sh
+      - name: Bouncer tests against soju
+        run: cargo test -p chat-core --test soju -- --ignored --test-threads=1

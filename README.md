@@ -8,7 +8,7 @@ WHOX, STS, MONITOR, mode tracking, standard replies), SASL SCRAM-SHA-256 / EXTER
 PLAIN, client certificates (CertFP), trusting self-signed server certificates by
 fingerprint, IRC colors and links, highlight words, notifications and a tray icon.
 
-**Phase 2 (in progress):** chat history: messages sent while you were away are fetched
+**Phase 2:** chat history: messages sent while you were away are fetched
 when you reconnect or join (IRCv3 `chathistory`), without repeats or notifications. Read markers:
 a "New messages" line shows where you left off, unread counts survive restarts, and reading
 on one client marks it read on your others (IRCv3 `draft/read-marker`). Replies and reactions:
@@ -19,8 +19,10 @@ click a reaction to add or take back yours (IRCv3 `+draft/reply`, `+draft/react`
 operate; the text is gone from the screen, the local store and search (IRCv3
 `draft/message-redaction`). Multi-line messages: Shift+Enter lines and long
 lines go as one message and arrive whole (IRCv3 `draft/multiline`); elsewhere they're
-split as before.
-Tested against [Ergo](https://github.com/ergochat/ergo).
+split as before. [soju](https://soju.im) bouncers: add your soju login once and each
+network on it shows up on its own, kept in step as you add, change or delete them in
+ircx (Settings → Networks) or anywhere else (`soju.im/bouncer-networks`).
+Tested against [Ergo](https://github.com/ergochat/ergo) and soju.
 
 ## Layout
 
@@ -32,7 +34,7 @@ crates/
   store/        (chat-store) SQLite: saved networks, history, FTS5 search. Batched writes.
   core/         (chat-core) Networks, reconnects, keyring, channel state, /commands, event bus.
 app/            Svelte UI (src/) + Tauri shell (src-tauri/)
-scripts/        ergo.sh: local test server in Docker
+scripts/        ergo.sh, soju.sh: local test server and bouncer in Docker
 docs/adr/       Architecture decisions
 ```
 
@@ -48,8 +50,19 @@ Local IRC server (Docker):
 scripts/ergo.sh
 ```
 
-It turns on message deletion, which Ergo leaves off by default; run it again after updating
-to pick up new settings (accounts and history are kept in the `ircx-ergo-data` volume).
+It turns on message deletion, which Ergo leaves off by default, and turns off its per-IP
+connection limits (every connection comes from the same Docker address); run it again after
+updating to pick up new settings (accounts and history are kept in the `ircx-ergo-data` volume).
+
+A soju bouncer in front of it, on 127.0.0.1:6668 (builds soju from source the first time):
+
+```bash
+scripts/soju.sh
+```
+
+Log in as `ircx-test` / `ircx-test-password` (test-only; the bouncer starts empty each time),
+then add networks from Settings → Networks → **Add network** (Ergo is `127.0.0.1`, port
+6667, no TLS).
 
 Terminal client (no GUI needed):
 
@@ -70,6 +83,7 @@ cd app && npm install && npm run tauri dev
 ```bash
 cargo test                                                         # unit + fake-server tests
 cargo test -p chat-core --test ergo -- --ignored --test-threads=1  # against local Ergo
+cargo test -p chat-core --test soju -- --ignored --test-threads=1  # against local soju
 cargo clippy --all-targets -- -D warnings
 ```
 
@@ -94,7 +108,7 @@ openssl req -x509 -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 
 
 ## What's next
 
-Phase 2, next: soju; older
-server history when scrolling past what's stored locally.
+Older server history when scrolling past what's stored locally (Phase 2 leftover), then
+Phase 3: plugins.
 Also from ircx-old: per-conversation notification levels, away after idle, Appearance
 settings (themes).
