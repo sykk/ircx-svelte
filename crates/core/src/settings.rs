@@ -133,6 +133,32 @@ pub struct AppSettings {
     /// How the window looks (the Appearance page). Saved on its own with
     /// [`crate::Core::set_appearance`].
     pub appearance: Appearance,
+    /// Conversations and networks that don't follow the defaults above.
+    /// Saved on their own with [`crate::Core::set_notify_level`].
+    pub notify_rules: Vec<NotifyRule>,
+}
+
+/// How much one conversation (or a whole network) may interrupt you.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NotifyLevel {
+    /// Every live message from someone else.
+    All,
+    /// Highlights only, direct messages included only when they highlight.
+    Highlights,
+    /// No desktop notifications, and no highlight badge. Unread counts still rise.
+    Mute,
+}
+
+/// A notification level for one conversation, or for a whole network when
+/// `buffer` is `None`. A conversation's own rule wins over its network's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotifyRule {
+    pub network: crate::NetworkId,
+    #[serde(default)]
+    pub buffer: Option<String>,
+    pub level: NotifyLevel,
 }
 
 /// How the window looks. Only the UI reads these; the core keeps them.
@@ -222,6 +248,7 @@ impl Default for AppSettings {
             close_to_tray: true,
             send_typing: true,
             appearance: Appearance::default(),
+            notify_rules: Vec::new(),
         }
     }
 }
@@ -245,8 +272,63 @@ impl QuietHours {
 }
 
 impl AppSettings {
+    /// The level set for this conversation, else for its network, else `None`
+    /// (the defaults apply).
+    pub fn notify_level(&self, network: crate::NetworkId, buffer: &str) -> Option<NotifyLevel> {
+        let key = crate::buffer_key(buffer);
+        let rule = |b: Option<&str>| {
+            self.notify_rules
+                .iter()
+                .find(|r| {
+                    r.network == network
+                        && r.buffer.as_deref().map(crate::buffer_key).as_deref() == b
+                })
+                .map(|r| r.level)
+        };
+        rule(Some(&key)).or_else(|| rule(None))
+    }
+
+    /// Whether a line should become a desktop notification, going by the
+    /// levels and defaults. Quiet hours and window focus are the caller's.
+    pub fn wants_notification(&self, line: &crate::Line) -> bool {
+        let Some(nick) = line.nick.as_deref() else {
+            return false;
+        };
+        if line.own || line.history || !line.kind.is_chat() || line.buffer == crate::SERVER_BUFFER {
+            return false;
+        }
+        let hushed = self
+            .hushed_nicks
+            .iter()
+            .any(|h| crate::buffer_key(h) == crate::buffer_key(nick));
+        match self.notify_level(line.network, &line.buffer) {
+            Some(NotifyLevel::Mute) => false,
+            Some(NotifyLevel::All) => !hushed,
+            Some(NotifyLevel::Highlights) => line.highlight,
+            None if !line.highlight => false,
+            None if line.buffer.starts_with(['#', '&']) => self.notify_highlights,
+            None => self.notify_direct_messages,
+        }
+    }
+
     pub(crate) fn normalized(mut self) -> Self {
         self.appearance = self.appearance.normalized();
+        // One rule per conversation (and per network); the last one set wins.
+        let mut rules: Vec<NotifyRule> = Vec::new();
+        for mut r in self.notify_rules.into_iter().rev() {
+            r.buffer = r
+                .buffer
+                .map(|b| b.trim().to_owned())
+                .filter(|b| !b.is_empty());
+            let key = r.buffer.as_deref().map(crate::buffer_key);
+            if !rules.iter().any(|o| {
+                o.network == r.network && o.buffer.as_deref().map(crate::buffer_key) == key
+            }) {
+                rules.push(r);
+            }
+        }
+        rules.reverse();
+        self.notify_rules = rules;
         self.highlight_words = clean_list(self.highlight_words);
         self.hushed_nicks = clean_list(self.hushed_nicks);
         let hhmm = |t: &str| {
@@ -319,5 +401,126 @@ mod tests {
         .normalized();
         assert_eq!(s.highlight_words, ["deploy"]);
         assert_eq!(s.quiet_hours, None);
+    }
+
+    fn rule(network: i64, buffer: Option<&str>, level: NotifyLevel) -> NotifyRule {
+        NotifyRule {
+            network: crate::NetworkId(network),
+            buffer: buffer.map(str::to_owned),
+            level,
+        }
+    }
+
+    fn line(buffer: &str, nick: &str, highlight: bool) -> crate::Line {
+        crate::Line {
+            network: crate::NetworkId(1),
+            buffer: buffer.into(),
+            time: 0,
+            kind: crate::LineKind::Message,
+            nick: Some(nick.into()),
+            text: "hello".into(),
+            own: false,
+            highlight,
+            msgid: None,
+            reply_to: None,
+            history: false,
+        }
+    }
+
+    #[test]
+    fn a_conversation_level_wins_over_its_network() {
+        let s = AppSettings {
+            notify_rules: vec![
+                rule(1, None, NotifyLevel::Mute),
+                rule(1, Some("#Rust"), NotifyLevel::All),
+            ],
+            ..Default::default()
+        };
+        let id = crate::NetworkId(1);
+        assert_eq!(
+            s.notify_level(id, "#rust"),
+            Some(NotifyLevel::All),
+            "case-folded"
+        );
+        assert_eq!(s.notify_level(id, "#other"), Some(NotifyLevel::Mute));
+        assert_eq!(s.notify_level(crate::NetworkId(2), "#rust"), None);
+    }
+
+    #[test]
+    fn levels_decide_notifications() {
+        let mut s = AppSettings::default();
+        // Defaults: highlights and direct messages (which always highlight).
+        assert!(s.wants_notification(&line("#a", "bob", true)));
+        assert!(!s.wants_notification(&line("#a", "bob", false)));
+        assert!(s.wants_notification(&line("bob", "bob", true)));
+        s.notify_highlights = false;
+        assert!(!s.wants_notification(&line("#a", "bob", true)));
+
+        s.notify_rules = vec![rule(1, Some("#a"), NotifyLevel::All)];
+        assert!(
+            s.wants_notification(&line("#a", "bob", false)),
+            "every message"
+        );
+        assert!(
+            !s.wants_notification(&line("#b", "bob", true)),
+            "elsewhere, the defaults"
+        );
+        s.hushed_nicks = vec!["Bob".into()];
+        assert!(
+            !s.wants_notification(&line("#a", "bob", false)),
+            "hushed still hushed"
+        );
+        s.hushed_nicks.clear();
+
+        let mut own = line("#a", "me", false);
+        own.own = true;
+        assert!(!s.wants_notification(&own));
+        let mut old = line("#a", "bob", true);
+        old.history = true;
+        assert!(!s.wants_notification(&old));
+        let mut join = line("#a", "bob", false);
+        join.kind = crate::LineKind::Join;
+        assert!(!s.wants_notification(&join));
+
+        s.notify_rules = vec![rule(1, None, NotifyLevel::Highlights)];
+        s.notify_highlights = false;
+        assert!(
+            s.wants_notification(&line("#a", "bob", true)),
+            "overrides the off default"
+        );
+        assert!(!s.wants_notification(&line("#a", "bob", false)));
+
+        s.notify_rules = vec![rule(1, None, NotifyLevel::Mute)];
+        s.notify_highlights = true;
+        assert!(!s.wants_notification(&line("#a", "bob", true)));
+        assert!(!s.wants_notification(&line("bob", "bob", true)));
+    }
+
+    #[test]
+    fn notify_rules_normalize() {
+        let s = AppSettings {
+            notify_rules: vec![
+                rule(1, Some("#a"), NotifyLevel::All),
+                rule(1, Some(" #A "), NotifyLevel::Mute),
+                rule(1, Some(""), NotifyLevel::Highlights),
+                rule(2, Some("#a"), NotifyLevel::All),
+            ],
+            ..Default::default()
+        }
+        .normalized();
+        assert_eq!(
+            s.notify_rules,
+            [
+                rule(1, Some("#A"), NotifyLevel::Mute),
+                rule(1, None, NotifyLevel::Highlights),
+                rule(2, Some("#a"), NotifyLevel::All),
+            ],
+            "one per conversation, the last wins; an empty buffer means the network"
+        );
+        let json = serde_json::to_value(&s.notify_rules[1]).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"network": 1, "buffer": null, "level": "highlights"})
+        );
     }
 }

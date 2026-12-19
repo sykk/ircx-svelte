@@ -30,7 +30,8 @@ use irc_client::proto::{Message, format, split};
 use irc_client::{Client, Config, Event, Sasl};
 use serde::Serialize;
 pub use settings::{
-    AppSettings, Appearance, NetworkForm, NetworkInfo, NetworkSettings, QuietHours,
+    AppSettings, Appearance, NetworkForm, NetworkInfo, NetworkSettings, NotifyLevel, NotifyRule,
+    QuietHours,
 };
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
@@ -278,7 +279,41 @@ impl Core {
     /// Saves app settings, except the appearance (see [`Core::set_appearance`]),
     /// which a page holding an older copy must not undo.
     pub fn set_app_settings(&self, mut settings: AppSettings) -> Result<AppSettings> {
-        settings.appearance = self.inner.app.lock().unwrap().appearance.clone();
+        let current = self.inner.app.lock().unwrap().clone();
+        settings.appearance = current.appearance;
+        settings.notify_rules = current.notify_rules;
+        self.save_app_settings(settings)
+    }
+
+    /// Sets how much a conversation (or with `buffer: None`, a whole network)
+    /// may interrupt you; `level: None` goes back to the defaults.
+    pub fn set_notify_level(
+        &self,
+        network: NetworkId,
+        buffer: Option<&str>,
+        level: Option<NotifyLevel>,
+    ) -> Result<AppSettings> {
+        if !self.nets().contains_key(&network) {
+            return Err(CoreError::UnknownNetwork);
+        }
+        let buffer = buffer.map(str::trim).filter(|b| !b.is_empty());
+        if buffer == Some(SERVER_BUFFER) {
+            return Err(CoreError::Invalid(
+                "The server buffer never notifies; set the network's level instead".into(),
+            ));
+        }
+        let key = buffer.map(buffer_key);
+        let mut settings = self.app_settings();
+        settings
+            .notify_rules
+            .retain(|r| r.network != network || r.buffer.as_deref().map(buffer_key) != key);
+        if let Some(level) = level {
+            settings.notify_rules.push(NotifyRule {
+                network,
+                buffer: buffer.map(str::to_owned),
+                level,
+            });
+        }
         self.save_app_settings(settings)
     }
 
@@ -527,6 +562,13 @@ impl Core {
             .await;
         self.store_secret(id, server_key(id), Some(String::new()))
             .await;
+        let mut settings = self.app_settings();
+        if settings.notify_rules.iter().any(|r| r.network == id) {
+            settings.notify_rules.retain(|r| r.network != id);
+            if let Err(e) = self.save_app_settings(settings) {
+                tracing::warn!(error = %e, "couldn't forget the network's notification levels");
+            }
+        }
         self.emit(CoreEvent::NetworkRemoved { network: id });
         Ok(())
     }

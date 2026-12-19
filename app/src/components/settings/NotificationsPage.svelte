@@ -1,8 +1,18 @@
 <script>
   import { invoke } from '@tauri-apps/api/core';
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { fold } from '../../lib/irc-format.js';
-  import { currentNetwork, displayName, networkList, presence } from '../../state.svelte.js';
+  import {
+    app,
+    currentBuffer,
+    currentNetwork,
+    displayName,
+    networkList,
+    ownNotifyLevel,
+    presence,
+    SERVER_BUFFER,
+    setNotifyLevel,
+  } from '../../state.svelte.js';
   import CheckField from './CheckField.svelte';
   import SettingsPage from './SettingsPage.svelte';
   import TypedList from './TypedList.svelte';
@@ -15,12 +25,21 @@
   let busy = $state(false);
   let watchNetwork = $state(currentNetwork()?.id ?? networkList()[0]?.id ?? null);
   let watchTyped = $state('');
+  /** The open conversation's level fields, scrolled to when opened from its bell. */
+  let hereFields = $state(null);
 
   onMount(async () => {
     try {
       s = await invoke('app_settings');
     } catch (e) {
       error = `Couldn't read the notification settings: ${e}`;
+    }
+    if (app.setup === 'here') {
+      // Only a hint for where to start: Escape should close the window, not clear it.
+      app.setup = null;
+      await tick();
+      hereFields?.scrollIntoView({ block: 'center' });
+      hereFields?.querySelector('select')?.focus({ preventScroll: true });
     }
   });
 
@@ -62,6 +81,39 @@
   const watched = $derived(
     networkList().flatMap((n) => (n.info.settings.monitor ?? []).map((nick) => ({ n, nick }))),
   );
+  /** Where the window is: offered first, as ircx-old did. */
+  const hereNetwork = $derived(currentNetwork());
+  const hereBuffer = $derived(currentBuffer()?.name ?? null);
+  const hereTarget = $derived(hereBuffer && hereBuffer !== SERVER_BUFFER ? hereBuffer : null);
+
+  const LEVELS = [
+    { value: '', label: 'Use the defaults' },
+    { value: 'all', label: 'Every message' },
+    { value: 'highlights', label: 'Highlights only' },
+    { value: 'mute', label: 'Nothing (muted)' },
+  ];
+  const LEVEL_NAMES = { all: 'Every message', highlights: 'Highlights only', mute: 'Muted' };
+
+  async function setLevel(network, buffer, level) {
+    busy = true;
+    try {
+      const saved = await setNotifyLevel(network, buffer, level || null);
+      if (s) s.notifyRules = saved.notifyRules;
+      error = '';
+    } catch (e) {
+      error = String(e);
+    } finally {
+      busy = false;
+    }
+  }
+
+  const rules = $derived(
+    app.notifyRules
+      .map((r) => ({ ...r, n: app.networks[r.network] }))
+      .filter((r) => r.n)
+      .sort((a, b) => displayName(a.n).localeCompare(displayName(b.n)) || (a.buffer ?? '').localeCompare(b.buffer ?? '')),
+  );
+
   const alreadyWatched = $derived(
     watched.some((w) => w.n.id === watchNetwork && fold(w.nick) === fold(watchTyped.trim())),
   );
@@ -113,6 +165,29 @@
         checked={s.notifyWatchedOnline}
         onchange={(notifyWatchedOnline) => save({ notifyWatchedOnline })}
       />
+      {#if hereNetwork}
+        <div class="pair" bind:this={hereFields}>
+          {#if hereTarget}
+            <label class="field">
+              <span>Notifications for {hereTarget}</span>
+              <select value={ownNotifyLevel(hereNetwork.id, hereTarget) ?? ''} onchange={(e) => setLevel(hereNetwork.id, hereTarget, e.currentTarget.value)}>
+                {#each LEVELS as l (l.value)}<option value={l.value}>{l.value ? l.label : `Use ${displayName(hereNetwork)}'s`}</option>{/each}
+              </select>
+            </label>
+          {/if}
+          <label class="field">
+            <span>Notifications on {displayName(hereNetwork)}</span>
+            <select value={ownNotifyLevel(hereNetwork.id, null) ?? ''} onchange={(e) => setLevel(hereNetwork.id, null, e.currentTarget.value)}>
+              {#each LEVELS as l (l.value)}<option value={l.value}>{l.label}</option>{/each}
+            </select>
+          </label>
+        </div>
+        <p class="note">
+          A conversation's own choice wins over its network's. Muting stops desktop notifications
+          and the highlight colour in the sidebar; unread counts still rise, and highlights are
+          still marked in the conversation.
+        </p>
+      {/if}
       <CheckField
         label="Use quiet hours"
         hint="No desktop notifications during this local-time range. Unread counts still change."
@@ -132,6 +207,26 @@
         </div>
       {/if}
       <p class="note">Nothing arrives for the conversation you're looking at while the window has focus.</p>
+    </section>
+
+    <section class="group">
+      <h3>Conversations with their own level</h3>
+      {#if rules.length === 0}
+        <p class="note">
+          None. Open a conversation and choose its level above, or with the bell in its header.
+        </p>
+      {:else}
+        <ul>
+          {#each rules as r (`${r.network}/${r.buffer ?? ''}`)}
+            <li>
+              <span class="nick">{r.buffer ?? `Everything on ${displayName(r.n)}`}</span>
+              {#if r.buffer}<span class="where">{displayName(r.n)}</span>{/if}
+              <span class="where level">{LEVEL_NAMES[r.level]}</span>
+              <button type="button" class="remove" aria-label="Use the defaults for {r.buffer ?? displayName(r.n)}" onclick={() => setLevel(r.network, r.buffer, null)}>Use defaults</button>
+            </li>
+          {/each}
+        </ul>
+      {/if}
     </section>
 
     <section class="group">
@@ -262,5 +357,8 @@
   }
   .remove:hover {
     color: var(--error);
+  }
+  .level {
+    min-width: 7em;
   }
 </style>
