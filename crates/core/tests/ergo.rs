@@ -34,11 +34,22 @@ async fn wait_for(
     want: impl Fn(&CoreEvent) -> bool,
 ) -> CoreEvent {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    // The last few lines seen, to explain a timeout.
+    let mut recent: std::collections::VecDeque<String> = Default::default();
     loop {
-        let ev = tokio::time::timeout_at(deadline, events.recv())
-            .await
-            .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
-            .expect("event stream closed");
+        let ev = match tokio::time::timeout_at(deadline, events.recv()).await {
+            Ok(ev) => ev.expect("event stream closed"),
+            Err(_) => panic!(
+                "timed out waiting for {what}; last lines:\n  {}",
+                Vec::from(recent).join("\n  ")
+            ),
+        };
+        if let CoreEvent::Line(l) = &ev {
+            if recent.len() == 15 {
+                recent.pop_front();
+            }
+            recent.push_back(format!("[{}] {}: {}", l.network.0, l.buffer, l.text));
+        }
         // A clean disconnect (error: None) is expected; a failure isn't.
         if let CoreEvent::Status {
             status: Status::Disconnected { error: Some(error) },
