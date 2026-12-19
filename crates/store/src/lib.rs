@@ -1,0 +1,583 @@
+//! SQLite storage for saved networks, buffers and message history, with
+//! full-text search (FTS5).
+//!
+//! Message writes go to a dedicated thread that batches them into
+//! transactions, so a busy channel never blocks the network code. Reads use a
+//! separate connection (WAL mode lets both run at once).
+
+use std::path::Path;
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::Serialize;
+
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("database error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("the storage writer thread has stopped")]
+    WriterGone,
+}
+
+pub type Result<T> = std::result::Result<T, StoreError>;
+
+/// A message to store. `buffer_key` is the case-folded buffer name.
+#[derive(Debug, Clone)]
+pub struct NewMessage {
+    pub network: i64,
+    pub buffer_key: String,
+    pub buffer_name: String,
+    /// Milliseconds since the Unix epoch.
+    pub time: i64,
+    pub kind: String,
+    pub nick: Option<String>,
+    /// Raw text, with IRC formatting codes.
+    pub text: String,
+    /// Text without formatting codes; this is what search indexes.
+    pub plain: String,
+    pub own: bool,
+    pub highlight: bool,
+    pub msgid: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredMessage {
+    pub id: i64,
+    pub network: i64,
+    pub buffer: String,
+    pub time: i64,
+    pub kind: String,
+    pub nick: Option<String>,
+    pub text: String,
+    pub own: bool,
+    pub highlight: bool,
+    pub msgid: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BufferInfo {
+    pub network: i64,
+    pub key: String,
+    pub name: String,
+}
+
+enum Write {
+    Message(NewMessage),
+    Flush(mpsc::Sender<()>),
+}
+
+#[derive(Clone)]
+pub struct Store {
+    reader: Arc<Mutex<Connection>>,
+    writer: mpsc::Sender<Write>,
+}
+
+const SCHEMA_VERSION: i32 = 1;
+/// How long the writer waits to gather more messages into one transaction.
+const BATCH_WINDOW: Duration = Duration::from_millis(200);
+const BATCH_MAX: usize = 500;
+
+impl Store {
+    /// Opens (creating if needed) the database at `path`.
+    pub fn open(path: &Path) -> Result<Self> {
+        let reader = open_connection(path)?;
+        migrate(&reader)?;
+        let writer_conn = open_connection(path)?;
+        Ok(Self::start(reader, writer_conn))
+    }
+
+    /// A throwaway database, for tests.
+    pub fn in_memory() -> Result<Self> {
+        // A shared in-memory database so the reader and writer see the same data.
+        let name = format!(
+            "file:chatstore-{}-{:?}?mode=memory&cache=shared",
+            std::process::id(),
+            std::time::Instant::now()
+        );
+        let flags = rusqlite::OpenFlags::default() | rusqlite::OpenFlags::SQLITE_OPEN_URI;
+        let reader = Connection::open_with_flags(&name, flags)?;
+        configure(&reader)?;
+        migrate(&reader)?;
+        let writer = Connection::open_with_flags(&name, flags)?;
+        configure(&writer)?;
+        Ok(Self::start(reader, writer))
+    }
+
+    fn start(reader: Connection, mut writer_conn: Connection) -> Self {
+        let (tx, rx) = mpsc::channel();
+        thread::Builder::new()
+            .name("chat-store-writer".into())
+            .spawn(move || writer_loop(&mut writer_conn, rx))
+            .expect("failed to start storage writer thread");
+        Self {
+            reader: Arc::new(Mutex::new(reader)),
+            writer: tx,
+        }
+    }
+
+    fn read<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<T> {
+        let conn = self.reader.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(f(&conn)?)
+    }
+
+    // ---- networks ----
+
+    /// Saves a new network's settings (opaque JSON) and returns its id.
+    pub fn add_network(&self, settings_json: &str) -> Result<i64> {
+        self.read(|c| {
+            c.execute(
+                "INSERT INTO networks (settings, position) VALUES (?1, (SELECT COALESCE(MAX(position), 0) + 1 FROM networks))",
+                [settings_json],
+            )?;
+            Ok(c.last_insert_rowid())
+        })
+    }
+
+    pub fn update_network(&self, id: i64, settings_json: &str) -> Result<()> {
+        self.read(|c| {
+            c.execute(
+                "UPDATE networks SET settings = ?2 WHERE id = ?1",
+                params![id, settings_json],
+            )
+        })?;
+        Ok(())
+    }
+
+    /// Deletes a network and all its history.
+    pub fn remove_network(&self, id: i64) -> Result<()> {
+        self.flush()?;
+        self.read(|c| c.execute("DELETE FROM networks WHERE id = ?1", [id]))?;
+        Ok(())
+    }
+
+    /// `(id, settings_json)` in sidebar order.
+    pub fn networks(&self) -> Result<Vec<(i64, String)>> {
+        self.read(|c| {
+            let mut stmt = c.prepare("SELECT id, settings FROM networks ORDER BY position, id")?;
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect()
+        })
+    }
+
+    // ---- buffers ----
+
+    /// Buffers that have history and weren't closed, per network.
+    pub fn open_buffers(&self) -> Result<Vec<BufferInfo>> {
+        self.read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT network, key, name FROM buffers WHERE closed = 0 ORDER BY network, key",
+            )?;
+            stmt.query_map([], |r| {
+                Ok(BufferInfo {
+                    network: r.get(0)?,
+                    key: r.get(1)?,
+                    name: r.get(2)?,
+                })
+            })?
+            .collect()
+        })
+    }
+
+    /// Hides a buffer from [`Store::open_buffers`] until it gets a new message.
+    pub fn close_buffer(&self, network: i64, key: &str) -> Result<()> {
+        self.flush()?;
+        self.read(|c| {
+            c.execute(
+                "UPDATE buffers SET closed = 1 WHERE network = ?1 AND key = ?2",
+                params![network, key],
+            )
+        })?;
+        Ok(())
+    }
+
+    // ---- messages ----
+
+    /// Queues a message to be written. Returns immediately.
+    pub fn insert(&self, message: NewMessage) -> Result<()> {
+        self.writer
+            .send(Write::Message(message))
+            .map_err(|_| StoreError::WriterGone)
+    }
+
+    /// Waits until every queued message is written.
+    pub fn flush(&self) -> Result<()> {
+        let (tx, rx) = mpsc::channel();
+        self.writer
+            .send(Write::Flush(tx))
+            .map_err(|_| StoreError::WriterGone)?;
+        rx.recv().map_err(|_| StoreError::WriterGone)
+    }
+
+    /// The `limit` most recent messages in a buffer older than `before` (ms),
+    /// returned oldest first.
+    pub fn backlog(
+        &self,
+        network: i64,
+        key: &str,
+        before: Option<i64>,
+        limit: u32,
+    ) -> Result<Vec<StoredMessage>> {
+        self.flush()?;
+        let mut rows = self.read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT m.id, m.network, b.name, m.time, m.kind, m.nick, m.text, m.own, m.highlight, m.msgid
+                 FROM messages m JOIN buffers b ON b.network = m.network AND b.key = m.buffer
+                 WHERE m.network = ?1 AND m.buffer = ?2 AND m.time < ?3
+                 ORDER BY m.time DESC, m.id DESC LIMIT ?4",
+            )?;
+            stmt.query_map(params![network, key, before.unwrap_or(i64::MAX), limit], row_to_message)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })?;
+        rows.reverse();
+        Ok(rows)
+    }
+
+    /// Full-text search over message text and nicks, newest first.
+    /// Every word in `query` must match (prefix match on the last word).
+    pub fn search(
+        &self,
+        query: &str,
+        network: Option<i64>,
+        key: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<StoredMessage>> {
+        let Some(fts) = fts_query(query) else {
+            return Ok(Vec::new());
+        };
+        self.flush()?;
+        self.read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT m.id, m.network, b.name, m.time, m.kind, m.nick, m.text, m.own, m.highlight, m.msgid
+                 FROM messages_fts f
+                 JOIN messages m ON m.id = f.rowid
+                 JOIN buffers b ON b.network = m.network AND b.key = m.buffer
+                 WHERE messages_fts MATCH ?1
+                   AND (?2 IS NULL OR m.network = ?2)
+                   AND (?3 IS NULL OR m.buffer = ?3)
+                 ORDER BY m.time DESC LIMIT ?4",
+            )?;
+            stmt.query_map(params![fts, network, key, limit], row_to_message)?.collect()
+        })
+    }
+
+    /// The newest message time in a buffer, if any.
+    pub fn last_time(&self, network: i64, key: &str) -> Result<Option<i64>> {
+        self.flush()?;
+        self.read(|c| {
+            c.query_row(
+                "SELECT MAX(time) FROM messages WHERE network = ?1 AND buffer = ?2",
+                params![network, key],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+            .optional()
+            .map(Option::flatten)
+        })
+    }
+}
+
+fn row_to_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredMessage> {
+    Ok(StoredMessage {
+        id: r.get(0)?,
+        network: r.get(1)?,
+        buffer: r.get(2)?,
+        time: r.get(3)?,
+        kind: r.get(4)?,
+        nick: r.get(5)?,
+        text: r.get(6)?,
+        own: r.get(7)?,
+        highlight: r.get(8)?,
+        msgid: r.get(9)?,
+    })
+}
+
+/// Turns user input into an FTS5 query: each word quoted (so punctuation is
+/// literal), all required, last word as a prefix.
+fn fts_query(input: &str) -> Option<String> {
+    let words: Vec<String> = input
+        .split_whitespace()
+        .map(|w| format!("\"{}\"", w.replace('"', "\"\"")))
+        .collect();
+    if words.is_empty() {
+        return None;
+    }
+    let mut q = words.join(" ");
+    q.push('*');
+    Some(q)
+}
+
+fn open_connection(path: &Path) -> Result<Connection> {
+    let conn = Connection::open(path)?;
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    configure(&conn)?;
+    Ok(conn)
+}
+
+fn configure(conn: &Connection) -> Result<()> {
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    Ok(())
+}
+
+fn migrate(conn: &Connection) -> Result<()> {
+    let version: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if version < 1 {
+        conn.execute_batch(
+            "BEGIN;
+            CREATE TABLE networks (
+                id INTEGER PRIMARY KEY,
+                settings TEXT NOT NULL,
+                position INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE buffers (
+                network INTEGER NOT NULL REFERENCES networks(id) ON DELETE CASCADE,
+                key TEXT NOT NULL,
+                name TEXT NOT NULL,
+                closed INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (network, key)
+            );
+            CREATE TABLE messages (
+                id INTEGER PRIMARY KEY,
+                network INTEGER NOT NULL REFERENCES networks(id) ON DELETE CASCADE,
+                buffer TEXT NOT NULL,
+                time INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                nick TEXT,
+                text TEXT NOT NULL,
+                plain TEXT NOT NULL,
+                own INTEGER NOT NULL,
+                highlight INTEGER NOT NULL,
+                msgid TEXT
+            );
+            CREATE INDEX messages_by_buffer ON messages (network, buffer, time);
+            CREATE VIRTUAL TABLE messages_fts USING fts5(
+                plain, nick, content = 'messages', content_rowid = 'id',
+                tokenize = 'unicode61 remove_diacritics 2'
+            );
+            CREATE TRIGGER messages_after_insert AFTER INSERT ON messages BEGIN
+                INSERT INTO messages_fts (rowid, plain, nick) VALUES (new.id, new.plain, new.nick);
+            END;
+            CREATE TRIGGER messages_after_delete AFTER DELETE ON messages BEGIN
+                INSERT INTO messages_fts (messages_fts, rowid, plain, nick)
+                VALUES ('delete', old.id, old.plain, old.nick);
+            END;
+            PRAGMA user_version = 1;
+            COMMIT;",
+        )?;
+    }
+    debug_assert_eq!(SCHEMA_VERSION, 1, "add a migration step above");
+    Ok(())
+}
+
+fn writer_loop(conn: &mut Connection, rx: mpsc::Receiver<Write>) {
+    let mut batch = Vec::new();
+    let mut waiters = Vec::new();
+    while let Ok(first) = rx.recv() {
+        let mut next = Some(first);
+        // Gather whatever else arrives in a short window.
+        let deadline = std::time::Instant::now() + BATCH_WINDOW;
+        loop {
+            match next.take() {
+                Some(Write::Message(m)) => batch.push(m),
+                Some(Write::Flush(w)) => {
+                    waiters.push(w);
+                    break; // flush right away
+                }
+                None => {}
+            }
+            if batch.len() >= BATCH_MAX {
+                break;
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            match rx.recv_timeout(deadline - now) {
+                Ok(w) => next = Some(w),
+                Err(_) => break,
+            }
+        }
+        if !batch.is_empty()
+            && let Err(e) = write_batch(conn, &batch)
+        {
+            tracing::error!(error = %e, count = batch.len(), "failed to store messages");
+        }
+        batch.clear();
+        for w in waiters.drain(..) {
+            let _ = w.send(());
+        }
+    }
+}
+
+fn write_batch(conn: &mut Connection, batch: &[NewMessage]) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    {
+        let mut upsert_buffer = tx.prepare_cached(
+            "INSERT INTO buffers (network, key, name, closed) VALUES (?1, ?2, ?3, 0)
+             ON CONFLICT (network, key) DO UPDATE SET name = excluded.name, closed = 0",
+        )?;
+        let mut insert = tx.prepare_cached(
+            "INSERT INTO messages (network, buffer, time, kind, nick, text, plain, own, highlight, msgid)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        )?;
+        for m in batch {
+            // A message for a network deleted meanwhile fails the foreign key; skip it.
+            if let Err(e) = upsert_buffer.execute(params![m.network, m.buffer_key, m.buffer_name]) {
+                tracing::debug!(error = %e, "skipping message for unknown network");
+                continue;
+            }
+            insert.execute(params![
+                m.network,
+                m.buffer_key,
+                m.time,
+                m.kind,
+                m.nick,
+                m.text,
+                m.plain,
+                m.own,
+                m.highlight,
+                m.msgid
+            ])?;
+        }
+    }
+    tx.commit()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn msg(network: i64, buffer: &str, time: i64, nick: &str, text: &str) -> NewMessage {
+        NewMessage {
+            network,
+            buffer_key: buffer.to_lowercase(),
+            buffer_name: buffer.to_owned(),
+            time,
+            kind: "message".into(),
+            nick: Some(nick.into()),
+            text: text.into(),
+            plain: text.into(),
+            own: false,
+            highlight: false,
+            msgid: None,
+        }
+    }
+
+    #[test]
+    fn networks_crud() {
+        let s = Store::in_memory().unwrap();
+        let a = s.add_network(r#"{"name":"a"}"#).unwrap();
+        let b = s.add_network(r#"{"name":"b"}"#).unwrap();
+        s.update_network(a, r#"{"name":"A"}"#).unwrap();
+        assert_eq!(
+            s.networks().unwrap(),
+            [(a, r#"{"name":"A"}"#.into()), (b, r#"{"name":"b"}"#.into())]
+        );
+        s.remove_network(a).unwrap();
+        assert_eq!(s.networks().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn backlog_pages_oldest_first() {
+        let s = Store::in_memory().unwrap();
+        let n = s.add_network("{}").unwrap();
+        for i in 0..10 {
+            s.insert(msg(n, "#Rust", 1000 + i, "bob", &format!("line {i}")))
+                .unwrap();
+        }
+        s.insert(msg(n, "#other", 1005, "bob", "elsewhere"))
+            .unwrap();
+
+        let page = s.backlog(n, "#rust", None, 3).unwrap();
+        assert_eq!(
+            page.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(),
+            ["line 7", "line 8", "line 9"]
+        );
+        assert_eq!(page[0].buffer, "#Rust");
+        let older = s.backlog(n, "#rust", Some(page[0].time), 3).unwrap();
+        assert_eq!(
+            older.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(),
+            ["line 4", "line 5", "line 6"]
+        );
+        assert_eq!(s.last_time(n, "#rust").unwrap(), Some(1009));
+        assert_eq!(s.last_time(n, "#none").unwrap(), None);
+    }
+
+    #[test]
+    fn full_text_search() {
+        let s = Store::in_memory().unwrap();
+        let n = s.add_network("{}").unwrap();
+        s.insert(msg(
+            n,
+            "#rust",
+            1,
+            "alice",
+            "Has anyone tried tokio-rustls?",
+        ))
+        .unwrap();
+        s.insert(msg(n, "#rust", 2, "bob", "rustls works great"))
+            .unwrap();
+        s.insert(msg(n, "#go", 3, "carol", "Café talk")).unwrap();
+
+        let hits = s.search("rustls", None, None, 10).unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].nick.as_deref(), Some("bob")); // newest first
+        assert_eq!(s.search("tok", None, None, 10).unwrap().len(), 1); // prefix
+        assert_eq!(s.search("cafe", None, None, 10).unwrap().len(), 1); // diacritics
+        assert_eq!(s.search("alice", None, None, 10).unwrap().len(), 1); // nick column
+        assert_eq!(
+            s.search("rustls", Some(n), Some("#go"), 10).unwrap().len(),
+            0
+        );
+        assert!(s.search("\"unbalanced", None, None, 10).is_ok());
+        assert!(s.search("   ", None, None, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn buffers_open_and_close() {
+        let s = Store::in_memory().unwrap();
+        let n = s.add_network("{}").unwrap();
+        s.insert(msg(n, "bob", 1, "bob", "hi")).unwrap();
+        s.flush().unwrap();
+        assert_eq!(s.open_buffers().unwrap().len(), 1);
+        s.close_buffer(n, "bob").unwrap();
+        assert!(s.open_buffers().unwrap().is_empty());
+        s.insert(msg(n, "bob", 2, "bob", "again")).unwrap();
+        s.flush().unwrap();
+        assert_eq!(s.open_buffers().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn removing_a_network_deletes_history_and_index() {
+        let s = Store::in_memory().unwrap();
+        let n = s.add_network("{}").unwrap();
+        s.insert(msg(n, "#a", 1, "x", "findme")).unwrap();
+        s.remove_network(n).unwrap();
+        assert!(s.search("findme", None, None, 10).unwrap().is_empty());
+        // Messages for the deleted network are dropped, not fatal.
+        s.insert(msg(n, "#a", 2, "x", "late")).unwrap();
+        s.flush().unwrap();
+    }
+
+    #[test]
+    fn reopening_a_file_keeps_data() {
+        let dir = std::env::temp_dir().join(format!("chatstore-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("test.db");
+        let _ = std::fs::remove_file(&path);
+        {
+            let s = Store::open(&path).unwrap();
+            let n = s.add_network("{}").unwrap();
+            s.insert(msg(n, "#a", 1, "x", "persisted")).unwrap();
+            s.flush().unwrap();
+        }
+        let s = Store::open(&path).unwrap();
+        assert_eq!(s.search("persisted", None, None, 10).unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

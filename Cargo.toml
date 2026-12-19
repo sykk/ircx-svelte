@@ -1,0 +1,32 @@
+[workspace]
+resolver = "3"
+members = ["crates/irc-proto", "crates/irc-client", "crates/store", "crates/core", "app/src-tauri"]
+# The Tauri app needs WebKitGTK + Node; run it with `npm run tauri dev` in app/.
+default-members = ["crates/irc-proto", "crates/irc-client", "crates/store", "crates/core"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "TBD"
+
+[workspace.dependencies]
+irc-proto = { path = "crates/irc-proto" }
+irc-client = { path = "crates/irc-client" }
+chat-core = { path = "crates/core" }
+chat-store = { path = "crates/store" }
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["codec", "rt"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
+webpki-roots = "1"
+futures = "0.3"
+bytes = "1"
+base64 = "0.22"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tauri = "2"
+tauri-build = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+jiff = "0.2"

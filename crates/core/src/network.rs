@@ -1,0 +1,998 @@
+//! Per-network state: turns connection events into [`CoreEvent`]s and tracks
+//! which channels we're in and who is in them.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use irc_client::Event;
+use irc_client::proto::{Message, Source, format, isupport::ISupport, modes};
+
+use crate::events::{CoreEvent, Line, LineKind, NetworkId, SERVER_BUFFER, Status, User};
+
+/// Token we put in our automatic WHOX queries so we can recognise the replies.
+const WHOX_TOKEN: &str = "42";
+const CLIENT_VERSION: &str = concat!("ircclient ", env!("CARGO_PKG_VERSION"));
+
+#[derive(Debug, Default)]
+struct Channel {
+    name: String,
+    /// Keyed by case-folded nick.
+    users: BTreeMap<String, User>,
+}
+
+pub(crate) struct NetworkState {
+    id: NetworkId,
+    nick: String,
+    isupport: ISupport,
+    /// Keyed by case-folded channel name.
+    channels: HashMap<String, Channel>,
+    /// NAMES replies collected until `366 RPL_ENDOFNAMES`.
+    pending_names: HashMap<String, Vec<User>>,
+    /// Channels we sent an automatic WHO for; their replies aren't shown.
+    auto_who: HashSet<String>,
+    /// Set when the server echoes our own QUIT.
+    quitting: bool,
+    /// Messages to send to the server (WHO after joining, CTCP replies).
+    outgoing: Vec<Message>,
+}
+
+impl NetworkState {
+    pub(crate) fn new(id: NetworkId, nick: String) -> Self {
+        Self {
+            id,
+            nick,
+            isupport: ISupport::default(),
+            channels: HashMap::new(),
+            pending_names: HashMap::new(),
+            auto_who: HashSet::new(),
+            quitting: false,
+            outgoing: Vec::new(),
+        }
+    }
+
+    pub(crate) fn is_channel(&self, target: &str) -> bool {
+        self.isupport.is_channel(target)
+    }
+
+    /// Case-folds per the server's CASEMAPPING, for map keys.
+    pub(crate) fn key(&self, s: &str) -> String {
+        self.isupport.casemapping().fold(s)
+    }
+
+    fn is_me(&self, nick: &str) -> bool {
+        self.isupport.casemapping().eq(nick, &self.nick)
+    }
+
+    /// Messages the state wants sent to the server.
+    pub(crate) fn take_outgoing(&mut self) -> Vec<Message> {
+        std::mem::take(&mut self.outgoing)
+    }
+
+    pub(crate) fn handle(&mut self, event: Event) -> Vec<CoreEvent> {
+        let mut out = Vec::new();
+        match event {
+            Event::Registered { nick } => {
+                self.nick = nick.clone();
+                self.quitting = false;
+                out.push(self.status(Status::Connected { nick: nick.clone() }));
+                out.push(CoreEvent::Nick {
+                    network: self.id,
+                    nick: nick.clone(),
+                });
+                out.push(self.server_line(LineKind::Server, format!("Connected as {nick}")));
+            }
+            Event::NetworkName(name) => out.push(CoreEvent::NetworkName {
+                network: self.id,
+                name,
+            }),
+            Event::CapsEnabled(caps) => {
+                out.push(self.server_line(
+                    LineKind::Server,
+                    format!("Capabilities enabled: {}", caps.join(" ")),
+                ));
+            }
+            Event::CapsDisabled(caps) => {
+                out.push(self.server_line(
+                    LineKind::Server,
+                    format!("Capabilities removed: {}", caps.join(" ")),
+                ));
+            }
+            Event::SaslSucceeded { account } => {
+                let who = account.unwrap_or_else(|| "your account".into());
+                out.push(self.server_line(LineKind::Server, format!("Logged in as {who} (SASL)")));
+            }
+            Event::SaslFailed { reason } => {
+                out.push(self.server_line(LineKind::Error, format!("SASL login failed: {reason}")));
+            }
+            Event::NickChanged { new, .. } => {
+                // The NICK message that follows updates channel lists.
+                out.push(CoreEvent::Nick {
+                    network: self.id,
+                    nick: new,
+                });
+            }
+            Event::StsUpgrade { port } => {
+                out.push(self.server_line(
+                    LineKind::Server,
+                    format!("The server requires TLS; reconnecting securely on port {port}"),
+                ));
+            }
+            Event::Message(msg) => self.on_message(msg, &mut out),
+            Event::Disconnected { error } => {
+                self.channels.clear();
+                self.pending_names.clear();
+                self.auto_who.clear();
+                let (kind, text) = match &error {
+                    Some(e) => (LineKind::Error, format!("Disconnected: {e}")),
+                    None => (LineKind::Server, "Disconnected".into()),
+                };
+                out.push(self.server_line(kind, text));
+                out.push(self.status(Status::Disconnected { error }));
+            }
+        }
+        out
+    }
+
+    fn on_message(&mut self, msg: Message, out: &mut Vec<CoreEvent>) {
+        let from = msg.nick().unwrap_or("").to_owned();
+        let p = |i: usize| msg.param(i);
+
+        match msg.command.as_str() {
+            "PRIVMSG" | "NOTICE" => self.on_privmsg(&msg, &from, out),
+            "JOIN" => {
+                let Some(chan) = p(0) else { return };
+                let key = self.key(chan);
+                if self.is_me(&from) {
+                    self.channels.insert(
+                        key.clone(),
+                        Channel {
+                            name: chan.to_owned(),
+                            users: BTreeMap::new(),
+                        },
+                    );
+                    out.push(CoreEvent::Joined {
+                        network: self.id,
+                        channel: chan.to_owned(),
+                    });
+                    // Learn who's away and logged in.
+                    self.auto_who.insert(key);
+                    let who = if self.isupport.whox() {
+                        Message::new("WHO", [chan.to_owned(), format!("%tcnfa,{WHOX_TOKEN}")])
+                    } else {
+                        Message::new("WHO", [chan])
+                    };
+                    self.outgoing.push(who);
+                } else {
+                    let mut user = User::new(&from);
+                    // extended-join: JOIN <channel> <account> :<realname>
+                    user.account = p(1).filter(|a| *a != "*").map(str::to_owned);
+                    let nick_key = self.key(&from);
+                    if let Some(c) = self.channels.get_mut(&key) {
+                        c.users.insert(nick_key, user);
+                        out.push(self.users_event(chan));
+                    }
+                }
+                out.push(self.line(
+                    &msg,
+                    chan,
+                    LineKind::Join,
+                    Some(&from),
+                    format!("{from} joined {chan}"),
+                ));
+            }
+            "PART" => {
+                let Some(chan) = p(0) else { return };
+                let reason = p(1).map(|r| format!(" ({r})")).unwrap_or_default();
+                out.push(self.line(
+                    &msg,
+                    chan,
+                    LineKind::Part,
+                    Some(&from),
+                    format!("{from} left {chan}{reason}"),
+                ));
+                self.remove_member(chan, &from, out);
+            }
+            "KICK" => {
+                let (Some(chan), Some(victim)) = (p(0), p(1)) else {
+                    return;
+                };
+                let reason = p(2).map(|r| format!(" ({r})")).unwrap_or_default();
+                out.push(self.line(
+                    &msg,
+                    chan,
+                    LineKind::Kick,
+                    Some(&from),
+                    format!("{from} kicked {victim}{reason}"),
+                ));
+                self.remove_member(chan, victim, out);
+            }
+            "QUIT" => {
+                if self.is_me(&from) {
+                    self.quitting = true;
+                }
+                let reason = p(0).map(|r| format!(" ({r})")).unwrap_or_default();
+                let nick_key = self.key(&from);
+                let chans: Vec<String> = self
+                    .channels
+                    .values_mut()
+                    .filter_map(|c| c.users.remove(&nick_key).map(|_| c.name.clone()))
+                    .collect();
+                for chan in chans {
+                    out.push(self.line(
+                        &msg,
+                        &chan,
+                        LineKind::Quit,
+                        Some(&from),
+                        format!("{from} quit{reason}"),
+                    ));
+                    out.push(self.users_event(&chan));
+                }
+            }
+            "NICK" => {
+                let Some(new) = p(0) else { return };
+                if self.is_me(&from) {
+                    self.nick = new.to_owned();
+                }
+                let (old_key, new_key) = (self.key(&from), self.key(new));
+                let mut chans = Vec::new();
+                for c in self.channels.values_mut() {
+                    if let Some(mut u) = c.users.remove(&old_key) {
+                        u.nick = new.to_owned();
+                        c.users.insert(new_key.clone(), u);
+                        chans.push(c.name.clone());
+                    }
+                }
+                for chan in chans {
+                    out.push(self.line(
+                        &msg,
+                        &chan,
+                        LineKind::Nick,
+                        Some(&from),
+                        format!("{from} is now known as {new}"),
+                    ));
+                    out.push(self.users_event(&chan));
+                }
+            }
+            "MODE" => {
+                let Some(target) = p(0) else { return };
+                let args = msg.params.get(1..).unwrap_or(&[]).join(" ");
+                if !self.is_channel(target) {
+                    out.push(self.line(
+                        &msg,
+                        SERVER_BUFFER,
+                        LineKind::Mode,
+                        None,
+                        format!("Your modes: {args}"),
+                    ));
+                    return;
+                }
+                let changes =
+                    modes::parse_channel_modes(msg.params.get(1..).unwrap_or(&[]), &self.isupport);
+                if self.apply_prefix_changes(target, &changes) {
+                    out.push(self.users_event(target));
+                }
+                let who = if from.is_empty() {
+                    "The server".to_owned()
+                } else {
+                    from.clone()
+                };
+                out.push(self.line(
+                    &msg,
+                    target,
+                    LineKind::Mode,
+                    Some(&from),
+                    format!("{who} sets mode {args}"),
+                ));
+            }
+            // away-notify: AWAY [:message]
+            "AWAY" => {
+                let away = p(0).is_some_and(|m| !m.is_empty());
+                self.update_user_everywhere(&from, |u| u.away = away, out);
+            }
+            // account-notify: ACCOUNT <account|*>
+            "ACCOUNT" => {
+                let account = p(0).filter(|a| *a != "*").map(str::to_owned);
+                self.update_user_everywhere(&from, |u| u.account = account.clone(), out);
+            }
+            // chghost/setname: nothing to show (that's the point of the caps).
+            "CHGHOST" | "SETNAME" => {}
+            "INVITE" => {
+                let (Some(target), Some(chan)) = (p(0), p(1)) else {
+                    return;
+                };
+                if self.is_me(target) {
+                    let mut ev = self.line(
+                        &msg,
+                        SERVER_BUFFER,
+                        LineKind::Invite,
+                        Some(&from),
+                        format!("{from} invited you to {chan}"),
+                    );
+                    if let CoreEvent::Line(l) = &mut ev {
+                        l.highlight = true;
+                    }
+                    out.push(ev);
+                } else {
+                    // invite-notify: someone else was invited.
+                    out.push(self.line(
+                        &msg,
+                        chan,
+                        LineKind::Invite,
+                        Some(&from),
+                        format!("{from} invited {target}"),
+                    ));
+                }
+            }
+            "TOPIC" => {
+                let (Some(chan), Some(topic)) = (p(0), p(1)) else {
+                    return;
+                };
+                out.push(CoreEvent::Topic {
+                    network: self.id,
+                    channel: chan.to_owned(),
+                    topic: topic.to_owned(),
+                });
+                out.push(self.line(
+                    &msg,
+                    chan,
+                    LineKind::Topic,
+                    Some(&from),
+                    format!("{from} changed the topic to: {topic}"),
+                ));
+            }
+            // RPL_TOPIC: <me> <channel> :<topic>
+            "332" => {
+                if let (Some(chan), Some(topic)) = (p(1), p(2)) {
+                    out.push(CoreEvent::Topic {
+                        network: self.id,
+                        channel: chan.to_owned(),
+                        topic: topic.to_owned(),
+                    });
+                }
+            }
+            // RPL_TOPICWHOTIME, RPL_CREATIONTIME: not shown yet.
+            "333" | "329" => {}
+            // RPL_NAMREPLY: <me> <symbol> <channel> :<names>
+            "353" => {
+                let (Some(chan), Some(names)) = (p(2), p(3)) else {
+                    return;
+                };
+                let (_, prefixes) = self.isupport.prefix();
+                let key = self.key(chan);
+                let users = self.pending_names.entry(key).or_default();
+                for entry in names.split(' ').filter(|n| !n.is_empty()) {
+                    let nick_start = entry
+                        .find(|c: char| !prefixes.contains(c))
+                        .unwrap_or(entry.len());
+                    let (prefix, rest) = entry.split_at(nick_start);
+                    // userhost-in-names gives nick!user@host.
+                    let mut user = User::new(Source::parse(rest).name);
+                    user.prefix = prefix.to_owned();
+                    users.push(user);
+                }
+            }
+            // RPL_ENDOFNAMES: <me> <channel> :End of /NAMES list
+            "366" => {
+                let Some(chan) = p(1) else { return };
+                let key = self.key(chan);
+                let users = self.pending_names.remove(&key).unwrap_or_default();
+                let keyed: BTreeMap<String, User> =
+                    users.into_iter().map(|u| (self.key(&u.nick), u)).collect();
+                if let Some(c) = self.channels.get_mut(&key) {
+                    // Keep away/account info a WHO reply may already have filled in.
+                    let merged = keyed
+                        .into_iter()
+                        .map(|(k, mut u)| {
+                            if let Some(old) = c.users.get(&k) {
+                                u.away = old.away;
+                                u.account = old.account.clone();
+                            }
+                            (k, u)
+                        })
+                        .collect();
+                    c.users = merged;
+                    out.push(self.users_event(chan));
+                }
+            }
+            // RPL_WHOREPLY: <me> <channel> <user> <host> <server> <nick> <flags> :<hops> <realname>
+            "352" => {
+                let (Some(chan), Some(nick), Some(flags)) = (p(1), p(5), p(6)) else {
+                    return;
+                };
+                let auto = self.auto_who.contains(&self.key(chan));
+                self.apply_who(chan, nick, flags, None);
+                if !auto {
+                    self.default_line(&msg, out);
+                }
+            }
+            // RPL_WHOSPCRPL (WHOX): <me> <token> <channel> <nick> <flags> <account>
+            "354" if p(1) == Some(WHOX_TOKEN) => {
+                let (Some(chan), Some(nick), Some(flags)) = (p(2), p(3), p(4)) else {
+                    return;
+                };
+                let account = p(5).filter(|a| *a != "0").map(str::to_owned);
+                self.apply_who(chan, nick, flags, Some(account));
+            }
+            // RPL_ENDOFWHO: <me> <mask> :End of WHO list
+            "315" => {
+                let Some(mask) = p(1) else { return };
+                if self.auto_who.remove(&self.key(mask)) {
+                    if self.channels.contains_key(&self.key(mask)) {
+                        out.push(self.users_event(mask));
+                    }
+                } else {
+                    self.default_line(&msg, out);
+                }
+            }
+            "005" => self.isupport.apply(&msg),
+            "CAP" | "PING" | "PONG" | "BATCH" | "ACK" => {}
+            // Standard replies: FAIL/WARN/NOTE <command> <code> [context...] :<description>
+            "FAIL" | "WARN" | "NOTE" => {
+                let kind = if msg.command == "FAIL" {
+                    LineKind::Error
+                } else {
+                    LineKind::Server
+                };
+                let cmd = p(0).unwrap_or("*");
+                let desc = msg.trailing().unwrap_or("");
+                out.push(self.line(&msg, SERVER_BUFFER, kind, None, format!("{cmd}: {desc}")));
+            }
+            "ERROR" => {
+                // After our own QUIT the server says goodbye with ERROR; that's not a failure.
+                let kind = if self.quitting {
+                    LineKind::Server
+                } else {
+                    LineKind::Error
+                };
+                out.push(self.line(
+                    &msg,
+                    SERVER_BUFFER,
+                    kind,
+                    None,
+                    msg.trailing().unwrap_or("").to_owned(),
+                ));
+            }
+            _ => self.default_line(&msg, out),
+        }
+    }
+
+    fn on_privmsg(&mut self, msg: &Message, from: &str, out: &mut Vec<CoreEvent>) {
+        let (Some(target), Some(text)) = (msg.param(0), msg.param(1)) else {
+            return;
+        };
+        // A server name has a dot and no user@host; a user has user@host,
+        // or (for our own local echo) just a nick.
+        let from_user = msg
+            .source
+            .as_ref()
+            .is_some_and(|s| s.user.is_some() || s.host.is_some() || !s.name.contains('.'));
+        // STATUSMSG targets like "@#chan" (to ops only) belong to the channel.
+        let statusmsg = self.isupport.get("STATUSMSG").unwrap_or("@+");
+        let channel = target.trim_start_matches(|c| statusmsg.contains(c));
+        let buffer = if self.is_channel(channel) {
+            channel.to_owned()
+        } else if !from_user || target == "*" || from.is_empty() {
+            SERVER_BUFFER.to_owned()
+        } else if self.is_me(from) {
+            target.to_owned()
+        } else {
+            from.to_owned()
+        };
+        let is_notice = msg.command == "NOTICE";
+        let mut kind = if is_notice {
+            LineKind::Notice
+        } else {
+            LineKind::Message
+        };
+        let mut body = text;
+        if let Some(ctcp) = text.strip_prefix('\x01') {
+            let ctcp = ctcp.strip_suffix('\x01').unwrap_or(ctcp);
+            let (name, arg) = ctcp.split_once(' ').unwrap_or((ctcp, ""));
+            if name.eq_ignore_ascii_case("ACTION") {
+                kind = LineKind::Action;
+                body = arg;
+            } else {
+                let what = if is_notice {
+                    "CTCP reply"
+                } else {
+                    "CTCP request"
+                };
+                let detail = if arg.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {arg}")
+                };
+                out.push(self.line(
+                    msg,
+                    SERVER_BUFFER,
+                    LineKind::Server,
+                    Some(from),
+                    format!("{what} {name} from {from}{detail}"),
+                ));
+                if !is_notice && from_user && !self.is_me(from) {
+                    let reply = match name.to_ascii_uppercase().as_str() {
+                        "VERSION" => Some(format!("\x01VERSION {CLIENT_VERSION}\x01")),
+                        "PING" => Some(format!("\x01PING {arg}\x01")),
+                        _ => None,
+                    };
+                    if let Some(reply) = reply {
+                        self.outgoing
+                            .push(Message::new("NOTICE", [from.to_owned(), reply]));
+                    }
+                }
+                return;
+            }
+        }
+        out.push(self.line(msg, &buffer, kind, Some(from), body.to_owned()));
+    }
+
+    /// Shows a message in the server buffer: numerics without our nick,
+    /// other commands with their name.
+    fn default_line(&self, msg: &Message, out: &mut Vec<CoreEvent>) {
+        let params = if msg.is_numeric() {
+            msg.params.get(1..).unwrap_or(&[])
+        } else {
+            &msg.params[..]
+        };
+        let mut text = params.join(" ");
+        if !msg.is_numeric() {
+            text = format!("{} {text}", msg.command);
+        }
+        let kind = if msg.is_numeric() && msg.command.starts_with(['4', '5']) {
+            LineKind::Error
+        } else {
+            LineKind::Server
+        };
+        out.push(self.line(msg, SERVER_BUFFER, kind, None, text.trim().to_owned()));
+    }
+
+    /// Applies prefix-mode changes (+o, -v, ...) to channel members.
+    /// Returns whether anything changed.
+    fn apply_prefix_changes(&mut self, chan: &str, changes: &[modes::ModeChange]) -> bool {
+        let (modes, prefixes) = self.isupport.prefix();
+        let chan_key = self.key(chan);
+        let mut changed = false;
+        for change in changes {
+            let (Some(i), Some(nick)) = (modes.find(change.mode), change.arg.as_deref()) else {
+                continue;
+            };
+            let Some(symbol) = prefixes.chars().nth(i) else {
+                continue;
+            };
+            let nick_key = self.key(nick);
+            let Some(user) = self
+                .channels
+                .get_mut(&chan_key)
+                .and_then(|c| c.users.get_mut(&nick_key))
+            else {
+                continue;
+            };
+            if change.add && !user.prefix.contains(symbol) {
+                user.prefix.push(symbol);
+                // Keep prefixes in rank order, highest first.
+                let mut chars: Vec<char> = user.prefix.chars().collect();
+                chars.sort_by_key(|c| prefixes.find(*c).unwrap_or(usize::MAX));
+                user.prefix = chars.into_iter().collect();
+                changed = true;
+            } else if !change.add && user.prefix.contains(symbol) {
+                user.prefix.retain(|c| c != symbol);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn apply_who(&mut self, chan: &str, nick: &str, flags: &str, account: Option<Option<String>>) {
+        let (chan_key, nick_key) = (self.key(chan), self.key(nick));
+        if let Some(user) = self
+            .channels
+            .get_mut(&chan_key)
+            .and_then(|c| c.users.get_mut(&nick_key))
+        {
+            user.away = flags.starts_with('G');
+            if let Some(account) = account {
+                user.account = account;
+            }
+        }
+    }
+
+    fn update_user_everywhere(
+        &mut self,
+        nick: &str,
+        f: impl Fn(&mut User),
+        out: &mut Vec<CoreEvent>,
+    ) {
+        let nick_key = self.key(nick);
+        let mut chans = Vec::new();
+        for c in self.channels.values_mut() {
+            if let Some(u) = c.users.get_mut(&nick_key) {
+                f(u);
+                chans.push(c.name.clone());
+            }
+        }
+        for chan in chans {
+            out.push(self.users_event(&chan));
+        }
+    }
+
+    fn remove_member(&mut self, chan: &str, nick: &str, out: &mut Vec<CoreEvent>) {
+        let chan_key = self.key(chan);
+        if self.is_me(nick) {
+            if let Some(c) = self.channels.remove(&chan_key) {
+                out.push(CoreEvent::Parted {
+                    network: self.id,
+                    channel: c.name,
+                });
+            }
+        } else {
+            let nick_key = self.key(nick);
+            if let Some(c) = self.channels.get_mut(&chan_key) {
+                c.users.remove(&nick_key);
+                out.push(self.users_event(chan));
+            }
+        }
+    }
+
+    fn users_event(&self, chan: &str) -> CoreEvent {
+        let (_, prefixes) = self.isupport.prefix();
+        let rank = |u: &User| {
+            u.prefix
+                .chars()
+                .next()
+                .and_then(|c| prefixes.find(c))
+                .unwrap_or(usize::MAX)
+        };
+        let mut users: Vec<User> = self
+            .channels
+            .get(&self.key(chan))
+            .map(|c| c.users.values().cloned().collect())
+            .unwrap_or_default();
+        users.sort_by(|a, b| {
+            rank(a)
+                .cmp(&rank(b))
+                .then_with(|| self.key(&a.nick).cmp(&self.key(&b.nick)))
+        });
+        let channel = self
+            .channels
+            .get(&self.key(chan))
+            .map_or(chan, |c| c.name.as_str())
+            .to_owned();
+        CoreEvent::Users {
+            network: self.id,
+            channel,
+            users,
+        }
+    }
+
+    /// Builds a line for a message from the server, working out `own` and `highlight`.
+    fn line(
+        &self,
+        msg: &Message,
+        buffer: &str,
+        kind: LineKind,
+        nick: Option<&str>,
+        text: String,
+    ) -> CoreEvent {
+        let own = nick.is_some_and(|n| self.is_me(n));
+        let highlight = kind.is_chat()
+            && !own
+            && nick.is_some_and(|n| !n.is_empty())
+            && buffer != SERVER_BUFFER
+            && (!self.is_channel(buffer) || self.mentions_me(&text));
+        CoreEvent::Line(Line {
+            network: self.id,
+            buffer: buffer.to_owned(),
+            time: message_time(msg),
+            kind,
+            nick: nick.filter(|n| !n.is_empty()).map(str::to_owned),
+            text,
+            own,
+            highlight,
+            msgid: msg
+                .tags
+                .get("msgid")
+                .filter(|m| !m.is_empty())
+                .map(str::to_owned),
+        })
+    }
+
+    /// Whether `text` contains our nick as a whole word.
+    fn mentions_me(&self, text: &str) -> bool {
+        let map = self.isupport.casemapping();
+        let hay: Vec<char> = format::strip(text)
+            .chars()
+            .map(|c| map.fold_char(c))
+            .collect();
+        let needle: Vec<char> = self.nick.chars().map(|c| map.fold_char(c)).collect();
+        if needle.is_empty() || hay.len() < needle.len() {
+            return false;
+        }
+        let is_nick_char = |c: char| c.is_alphanumeric() || "_-[]\\`^{}|".contains(c);
+        (0..=hay.len() - needle.len()).any(|i| {
+            hay[i..i + needle.len()] == needle[..]
+                && (i == 0 || !is_nick_char(hay[i - 1]))
+                && hay.get(i + needle.len()).is_none_or(|c| !is_nick_char(*c))
+        })
+    }
+
+    fn status(&self, status: Status) -> CoreEvent {
+        CoreEvent::Status {
+            network: self.id,
+            status,
+        }
+    }
+
+    pub(crate) fn server_line(&self, kind: LineKind, text: String) -> CoreEvent {
+        server_line(self.id, kind, text)
+    }
+}
+
+pub(crate) fn server_line(network: NetworkId, kind: LineKind, text: String) -> CoreEvent {
+    CoreEvent::Line(Line {
+        network,
+        buffer: SERVER_BUFFER.to_owned(),
+        time: now_ms(),
+        kind,
+        nick: None,
+        text,
+        own: false,
+        highlight: false,
+        msgid: None,
+    })
+}
+
+fn message_time(msg: &Message) -> i64 {
+    msg.tags
+        .get("time")
+        .and_then(|t| t.parse::<jiff::Timestamp>().ok())
+        .map(|t| t.as_millisecond())
+        .unwrap_or_else(now_ms)
+}
+
+pub(crate) fn now_ms() -> i64 {
+    jiff::Timestamp::now().as_millisecond()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn feed(state: &mut NetworkState, line: &str) -> Vec<CoreEvent> {
+        state.handle(Event::Message(Message::parse(line).unwrap()))
+    }
+
+    fn lines(events: &[CoreEvent]) -> Vec<(&str, LineKind, &str)> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                CoreEvent::Line(l) => Some((l.buffer.as_str(), l.kind, l.text.as_str())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn first_line(events: &[CoreEvent]) -> &Line {
+        events
+            .iter()
+            .find_map(|e| {
+                if let CoreEvent::Line(l) = e {
+                    Some(l)
+                } else {
+                    None
+                }
+            })
+            .unwrap()
+    }
+
+    fn users(events: &[CoreEvent]) -> Option<Vec<String>> {
+        events.iter().rev().find_map(|e| match e {
+            CoreEvent::Users { users, .. } => Some(
+                users
+                    .iter()
+                    .map(|u| {
+                        format!(
+                            "{}{}{}",
+                            u.prefix,
+                            u.nick,
+                            if u.away { " (away)" } else { "" }
+                        )
+                    })
+                    .collect(),
+            ),
+            _ => None,
+        })
+    }
+
+    fn joined_state() -> NetworkState {
+        let mut s = NetworkState::new(NetworkId(1), "me".into());
+        feed(
+            &mut s,
+            ":srv 005 me PREFIX=(ov)@+ CHANMODES=beI,k,l,imnst WHOX :are supported",
+        );
+        feed(&mut s, ":me!m@h JOIN #rust");
+        feed(&mut s, ":srv 353 me = #rust :me +zed @Alice bob!b@h");
+        feed(&mut s, ":srv 366 me #rust :End of /NAMES list");
+        s
+    }
+
+    #[test]
+    fn routes_messages_to_buffers() {
+        let mut s = NetworkState::new(NetworkId(1), "me".into());
+        let ev = feed(
+            &mut s,
+            "@time=2026-12-18T10:00:00.000Z :bob!b@h PRIVMSG #rust :\x02hi\x02 all",
+        );
+        assert_eq!(lines(&ev), [("#rust", LineKind::Message, "\x02hi\x02 all")]);
+        assert_eq!(first_line(&ev).time, 1_797_588_000_000);
+
+        let ev = feed(&mut s, ":bob!b@h PRIVMSG me :psst");
+        assert_eq!(lines(&ev)[0].0, "bob");
+        let ev = feed(&mut s, ":me!m@h PRIVMSG bob :reply");
+        assert_eq!(lines(&ev)[0].0, "bob");
+        let ev = feed(
+            &mut s,
+            ":irc.example.net NOTICE * :Looking up your hostname",
+        );
+        assert_eq!(lines(&ev)[0].0, SERVER_BUFFER);
+        let ev = feed(&mut s, ":bob!b@h PRIVMSG #rust :\x01ACTION waves\x01");
+        assert_eq!(lines(&ev), [("#rust", LineKind::Action, "waves")]);
+        let ev = feed(&mut s, ":bob!b@h NOTICE @#rust :ops only");
+        assert_eq!(lines(&ev)[0].0, "#rust");
+    }
+
+    #[test]
+    fn highlights() {
+        let mut s = NetworkState::new(NetworkId(1), "Me[x]".into());
+        let hl = |s: &mut NetworkState, line: &str| first_line(&feed(s, line)).highlight;
+        assert!(hl(&mut s, ":bob!b@h PRIVMSG #c :hey me{x}, look")); // rfc1459 casemapping
+        assert!(hl(&mut s, ":bob!b@h PRIVMSG #c :\x02me[x]\x02: hi"));
+        assert!(!hl(&mut s, ":bob!b@h PRIVMSG #c :someme[x]"));
+        assert!(!hl(&mut s, ":bob!b@h PRIVMSG #c :hello all"));
+        assert!(hl(&mut s, ":bob!b@h PRIVMSG Me[x] :private")); // queries always
+        assert!(!hl(
+            &mut s,
+            ":Me[x]!m@h PRIVMSG #c :me[x] talking about myself"
+        ));
+        assert!(!hl(&mut s, ":srv.example NOTICE Me[x] :server notice"));
+    }
+
+    #[test]
+    fn tracks_channel_members_and_sends_who() {
+        let mut s = NetworkState::new(NetworkId(1), "me".into());
+        feed(&mut s, ":srv 005 me PREFIX=(ov)@+ WHOX :are supported");
+        let ev = feed(&mut s, ":me!m@h JOIN #rust");
+        assert!(ev.contains(&CoreEvent::Joined {
+            network: NetworkId(1),
+            channel: "#rust".into()
+        }));
+        assert_eq!(
+            s.take_outgoing(),
+            [Message::new("WHO", ["#rust", "%tcnfa,42"])]
+        );
+
+        feed(&mut s, ":srv 353 me = #rust :me +zed @Alice bob!b@h");
+        let ev = feed(&mut s, ":srv 366 me #rust :End of /NAMES list");
+        assert_eq!(users(&ev).unwrap(), ["@Alice", "+zed", "bob", "me"]);
+
+        // WHOX replies fill in away/account and aren't shown.
+        let ev = feed(&mut s, ":srv 354 me 42 #rust bob G bobacct");
+        assert!(lines(&ev).is_empty());
+        let ev = feed(&mut s, ":srv 315 me #rust :End of WHO list");
+        assert!(lines(&ev).is_empty());
+        assert_eq!(users(&ev).unwrap(), ["@Alice", "+zed", "bob (away)", "me"]);
+
+        let ev = feed(&mut s, ":carol!c@h JOIN #rust carolacct :Carol");
+        assert!(users(&ev).unwrap().contains(&"carol".to_string()));
+        let ev = feed(&mut s, ":bob!b@h NICK robert");
+        assert_eq!(lines(&ev)[0].2, "bob is now known as robert");
+        let ev = feed(&mut s, ":robert!b@h QUIT :bye");
+        assert_eq!(users(&ev).unwrap(), ["@Alice", "+zed", "carol", "me"]);
+        let ev = feed(&mut s, ":Alice!a@h KICK #rust carol :spam");
+        assert_eq!(users(&ev).unwrap(), ["@Alice", "+zed", "me"]);
+
+        let ev = feed(&mut s, ":me!m@h PART #rust");
+        assert!(ev.contains(&CoreEvent::Parted {
+            network: NetworkId(1),
+            channel: "#rust".into()
+        }));
+        assert!(s.channels.is_empty());
+    }
+
+    #[test]
+    fn mode_changes_update_prefixes() {
+        let mut s = joined_state();
+        let ev = feed(&mut s, ":Alice!a@h MODE #rust +ov-v+l bob bob zed 50");
+        assert_eq!(users(&ev).unwrap(), ["@Alice", "@+bob", "me", "zed"]);
+        assert_eq!(
+            lines(&ev),
+            [(
+                "#rust",
+                LineKind::Mode,
+                "Alice sets mode +ov-v+l bob bob zed 50"
+            )]
+        );
+        let ev = feed(&mut s, ":Alice!a@h MODE #rust -o bob");
+        assert_eq!(users(&ev).unwrap(), ["@Alice", "+bob", "me", "zed"]);
+    }
+
+    #[test]
+    fn away_and_account_notify() {
+        let mut s = joined_state();
+        let ev = feed(&mut s, ":bob!b@h AWAY :lunch");
+        assert!(users(&ev).unwrap().contains(&"bob (away)".to_string()));
+        assert!(lines(&ev).is_empty());
+        let ev = feed(&mut s, ":bob!b@h AWAY");
+        assert!(users(&ev).unwrap().contains(&"bob".to_string()));
+        feed(&mut s, ":bob!b@h ACCOUNT bobby");
+        let acct = s.channels["#rust"].users["bob"].account.clone();
+        assert_eq!(acct.as_deref(), Some("bobby"));
+    }
+
+    #[test]
+    fn casemapping_is_used_for_keys() {
+        let mut s = NetworkState::new(NetworkId(1), "me".into());
+        feed(&mut s, ":srv 005 me CASEMAPPING=rfc1459 :are supported");
+        feed(&mut s, ":me!m@h JOIN #Chan[1]");
+        let ev = feed(&mut s, ":me!m@h PART #chan{1}");
+        assert!(ev.contains(&CoreEvent::Parted {
+            network: NetworkId(1),
+            channel: "#Chan[1]".into()
+        }));
+    }
+
+    #[test]
+    fn invites_standard_replies_and_ctcp() {
+        let mut s = NetworkState::new(NetworkId(1), "me".into());
+        let ev = feed(&mut s, ":bob!b@h INVITE me #secret");
+        assert_eq!(
+            lines(&ev),
+            [(
+                SERVER_BUFFER,
+                LineKind::Invite,
+                "bob invited you to #secret"
+            )]
+        );
+        assert!(first_line(&ev).highlight);
+
+        let ev = feed(&mut s, ":srv FAIL JOIN CHANNEL_FULL #c :Channel is full");
+        assert_eq!(
+            lines(&ev),
+            [(SERVER_BUFFER, LineKind::Error, "JOIN: Channel is full")]
+        );
+
+        feed(&mut s, ":bob!b@h PRIVMSG me :\x01VERSION\x01");
+        let out = s.take_outgoing();
+        assert_eq!(out[0].command, "NOTICE");
+        assert!(out[0].params[1].starts_with("\x01VERSION ircclient"));
+    }
+
+    #[test]
+    fn numerics_go_to_server_buffer() {
+        let mut s = NetworkState::new(NetworkId(1), "me".into());
+        let ev = feed(&mut s, ":srv 372 me :- Welcome to the MOTD");
+        assert_eq!(
+            lines(&ev),
+            [(SERVER_BUFFER, LineKind::Server, "- Welcome to the MOTD")]
+        );
+        let ev = feed(&mut s, ":srv 401 me nobody :No such nick");
+        assert_eq!(
+            lines(&ev),
+            [(SERVER_BUFFER, LineKind::Error, "nobody No such nick")]
+        );
+    }
+
+    #[test]
+    fn events_serialize_for_the_ui() {
+        let ev = CoreEvent::Status {
+            network: NetworkId(3),
+            status: Status::Reconnecting {
+                attempt: 2,
+                delay_ms: 2000,
+            },
+        };
+        let json = serde_json::to_string(&ev).unwrap();
+        assert_eq!(
+            json,
+            r#"{"type":"status","network":3,"status":{"state":"reconnecting","attempt":2,"delayMs":2000}}"#
+        );
+    }
+}

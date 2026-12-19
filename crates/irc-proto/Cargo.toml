@@ -1,0 +1,10 @@
+[package]
+name = "irc-proto"
+description = "IRC + IRCv3 message parsing and serialization (no I/O)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true

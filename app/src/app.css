@@ -1,0 +1,62 @@
+/* Theme tokens. Themes (and later, theme plugins) only override these. */
+:root {
+  --bg: #1e1f24;
+  --bg-sidebar: #17181c;
+  --bg-elevated: #26272d;
+  --bg-hover: #2d2e35;
+  --bg-active: #353640;
+  --fg: #e3e4e8;
+  --fg-muted: #9a9ca5;
+  --fg-faint: #6b6d76;
+  --accent: #5865f2;
+  --error: #f0606a;
+  --warn: #e0a23a;
+  --ok: #3ba55d;
+  --link: #7aa2ff;
+  --highlight: #e0566a;
+  --highlight-bg: rgb(224 86 106 / 0.1);
+  --nick-lightness: 66%;
+  --border: #2e2f36;
+  --font: system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --font-mono: ui-monospace, 'JetBrains Mono', 'Fira Code', monospace;
+  --radius: 6px;
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    --bg: #ffffff;
+    --bg-sidebar: #f3f4f6;
+    --bg-elevated: #f8f9fa;
+    --bg-hover: #e9eaee;
+    --bg-active: #dfe1e6;
+    --fg: #1d1e22;
+    --fg-muted: #5c5f68;
+    --fg-faint: #8b8e97;
+    --border: #e1e3e8;
+    --link: #2f5fd0;
+    --highlight-bg: rgb(224 86 106 / 0.08);
+    --nick-lightness: 38%;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  margin: 0;
+  height: 100%;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--font);
+  font-size: 14px;
+}
+
+button,
+input,
+textarea {
+  font: inherit;
+  color: inherit;
+}

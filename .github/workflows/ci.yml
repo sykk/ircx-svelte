@@ -1,0 +1,21 @@
+name: CI
+on: [push, pull_request]
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    services:
+      ergo:
+        image: ghcr.io/ergochat/ergo:stable
+        ports: ["6667:6667"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy -- -D warnings
+      - run: cargo test
+      - name: Conformance tests against Ergo
+        run: cargo test -p chat-core --test ergo -- --ignored --test-threads=1

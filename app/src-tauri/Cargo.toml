@@ -1,0 +1,20 @@
+[package]
+name = "ircclient-desktop"
+description = "Desktop shell: hosts the core and bridges it to the web UI"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[build-dependencies]
+tauri-build.workspace = true
+
+[dependencies]
+chat-core.workspace = true
+tauri = { workspace = true, features = ["tray-icon"] }
+tauri-plugin-notification = "2"
+tauri-plugin-opener = "2"
+tokio.workspace = true
+serde.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

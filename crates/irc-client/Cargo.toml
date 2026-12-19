@@ -1,0 +1,23 @@
+[package]
+name = "irc-client"
+description = "One IRC connection: TLS, registration, CAP/SASL, ping, state"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+irc-proto.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tokio-rustls.workspace = true
+webpki-roots.workspace = true
+futures.workspace = true
+bytes.workspace = true
+base64.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+tracing-subscriber.workspace = true

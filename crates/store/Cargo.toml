@@ -1,0 +1,16 @@
+[package]
+name = "chat-store"
+description = "SQLite storage: saved networks, message history and full-text search"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "chat_store"
+
+[dependencies]
+rusqlite = { version = "0.44", features = ["bundled"] }
+thiserror.workspace = true
+tracing.workspace = true
+serde.workspace = true
