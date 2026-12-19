@@ -88,6 +88,15 @@ pub enum CoreEvent {
         network: NetworkId,
         replies: bool,
         reactions: bool,
+        typing: bool,
+    },
+    /// Someone's typing state in a buffer changed (IRCv3 `+typing`).
+    /// The UI expires `Active` after 6s and `Paused` after 30s on its own.
+    Typing {
+        network: NetworkId,
+        buffer: String,
+        nick: String,
+        state: TypingState,
     },
     /// Show this buffer (e.g. after `/query nick`).
     BufferOpened {
@@ -150,6 +159,24 @@ impl User {
             prefix: String::new(),
             away: false,
             account: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TypingState {
+    Active,
+    Paused,
+    Done,
+}
+
+impl TypingState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TypingState::Active => "active",
+            TypingState::Paused => "paused",
+            TypingState::Done => "done",
         }
     }
 }

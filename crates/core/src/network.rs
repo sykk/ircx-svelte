@@ -6,7 +6,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use irc_client::Event;
 use irc_client::proto::{Message, Source, format, isupport::ISupport, modes};
 
-use crate::events::{CoreEvent, Line, LineKind, NetworkId, SERVER_BUFFER, Status, User};
+use crate::events::{
+    CoreEvent, Line, LineKind, NetworkId, SERVER_BUFFER, Status, TypingState, User,
+};
 
 /// Token we put in our automatic WHOX queries so we can recognise the replies.
 const WHOX_TOKEN: &str = "42";
@@ -731,17 +733,13 @@ impl NetworkState {
             network: self.id,
             replies: self.client_tag_allowed("draft/reply"),
             reactions: self.client_tag_allowed("draft/react"),
+            typing: self.client_tag_allowed("typing"),
         }
     }
 
     /// The buffer a PRIVMSG/NOTICE/TAGMSG to `target` from `from` belongs in.
     fn chat_buffer(&self, msg: &Message, target: &str, from: &str) -> String {
-        // A server name has a dot and no user@host; a user has user@host,
-        // or (for our own local echo) just a nick.
-        let from_user = msg
-            .source
-            .as_ref()
-            .is_some_and(|s| s.user.is_some() || s.host.is_some() || !s.name.contains('.'));
+        let from_user = from_user(msg);
         // STATUSMSG targets like "@#chan" (to ops only) belong to the channel.
         let statusmsg = self.isupport.get("STATUSMSG").unwrap_or("@+");
         let channel = target.trim_start_matches(|c| statusmsg.contains(c));
@@ -760,6 +758,28 @@ impl NetworkState {
     /// `+draft/unreact` to take one back) to the message in `+draft/reply`.
     fn on_tagmsg(&mut self, msg: &Message, from: &str, out: &mut Vec<CoreEvent>) {
         let Some(target) = msg.param(0) else { return };
+        if let Some(state) = msg.tags.get("+typing") {
+            let state = match state {
+                "active" => TypingState::Active,
+                "paused" => TypingState::Paused,
+                "done" => TypingState::Done,
+                _ => return,
+            };
+            // Old typing from history, our own echo, or a server: nothing to show.
+            if self.replaying || from.is_empty() || self.is_me(from) || !from_user(msg) {
+                return;
+            }
+            let buffer = self.chat_buffer(msg, target, from);
+            if buffer != SERVER_BUFFER {
+                out.push(CoreEvent::Typing {
+                    network: self.id,
+                    buffer,
+                    nick: from.to_owned(),
+                    state,
+                });
+            }
+            return;
+        }
         let Some(parent) = msg.tags.get("+draft/reply").filter(|m| !m.is_empty()) else {
             return;
         };
@@ -793,10 +813,7 @@ impl NetworkState {
             return;
         };
         let buffer = self.chat_buffer(msg, target, from);
-        let from_user = msg
-            .source
-            .as_ref()
-            .is_some_and(|s| s.user.is_some() || s.host.is_some() || !s.name.contains('.'));
+        let from_user = from_user(msg);
         let is_notice = msg.command == "NOTICE";
         let mut kind = if is_notice {
             LineKind::Notice
@@ -1102,6 +1119,15 @@ pub(crate) fn iso_time(ms: i64) -> String {
         .unwrap_or_else(|_| "*".into())
 }
 
+/// Whether a message comes from a user rather than a server. A server name
+/// has a dot and no user@host; a user has user@host, or (for our own local
+/// echo) just a nick.
+fn from_user(msg: &Message) -> bool {
+    msg.source
+        .as_ref()
+        .is_some_and(|s| s.user.is_some() || s.host.is_some() || !s.name.contains('.'))
+}
+
 fn parse_iso_time(s: &str) -> Option<i64> {
     s.parse::<jiff::Timestamp>()
         .ok()
@@ -1306,11 +1332,61 @@ mod tests {
             )
             .is_empty()
         );
-        assert!(feed(&mut s, "@+typing=active :bob!b@h TAGMSG #rust").is_empty());
+        assert!(
+            matches!(
+                &feed(&mut s, "@+typing=active :bob!b@h TAGMSG #rust")[..],
+                [CoreEvent::Typing { .. }]
+            ),
+            "typing isn't a reaction"
+        );
         assert!(
             feed(&mut s, "@+draft/react=👍 :bob!b@h TAGMSG #rust").is_empty(),
             "needs a message to react to"
         );
+    }
+
+    #[test]
+    fn typing_notifications() {
+        let mut s = NetworkState::new(NetworkId(1), "me".into());
+        let typing = |buffer: &str, nick: &str, state| CoreEvent::Typing {
+            network: NetworkId(1),
+            buffer: buffer.into(),
+            nick: nick.into(),
+            state,
+        };
+        assert_eq!(
+            feed(&mut s, "@+typing=active :bob!b@h TAGMSG #rust"),
+            [typing("#rust", "bob", TypingState::Active)]
+        );
+        assert_eq!(
+            feed(&mut s, "@+typing=paused :bob!b@h TAGMSG me"),
+            [typing("bob", "bob", TypingState::Paused)]
+        );
+        assert_eq!(
+            feed(&mut s, "@+typing=done :bob!b@h TAGMSG #rust"),
+            [typing("#rust", "bob", TypingState::Done)]
+        );
+        assert!(
+            feed(&mut s, "@+typing=sleeping :bob!b@h TAGMSG #rust").is_empty(),
+            "unknown state"
+        );
+        assert!(
+            feed(&mut s, "@+typing=active :me!m@h TAGMSG #rust").is_empty(),
+            "our own echo"
+        );
+        assert!(
+            feed(&mut s, "@+typing=active :irc.example.com TAGMSG #rust").is_empty(),
+            "not from a user"
+        );
+
+        // Typing in a history batch is long over.
+        s.handle(Event::CapsEnabled(vec![
+            "draft/chathistory".into(),
+            "batch".into(),
+        ]));
+        feed(&mut s, ":srv BATCH +h chathistory #rust");
+        assert!(feed(&mut s, "@batch=h;+typing=active :bob!b@h TAGMSG #rust").is_empty());
+        feed(&mut s, ":srv BATCH -h");
     }
 
     #[test]

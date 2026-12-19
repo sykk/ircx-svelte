@@ -62,6 +62,7 @@ function ensureNetwork(info) {
       /** The connection lets us reply to / react to messages. */
       replies: false,
       reactions: false,
+      typing: false,
     };
     ensureBuffer(info.id, SERVER_BUFFER);
   } else {
@@ -91,6 +92,8 @@ export function ensureBuffer(networkId, name) {
       historyLoaded: name === SERVER_BUFFER, // the server buffer isn't stored
       noMoreHistory: name === SERVER_BUFFER,
       loadingHistory: false,
+      /** Who's typing here: nick -> 'active' | 'paused'. */
+      typing: {},
     };
   }
   return n.buffers[key];
@@ -178,6 +181,29 @@ function toLine(l) {
   return { ...l, reactions: l.reactions ?? [], uid: nextUid++ };
 }
 
+/** Typing states expire if no update follows (the spec's timeouts). */
+const TYPING_EXPIRY = { active: 6_000, paused: 30_000 };
+const typingTimers = new Map();
+
+function setTyping(networkId, b, nick, state) {
+  const id = `${networkId}/${b.key}/${fold(nick)}`;
+  clearTimeout(typingTimers.get(id));
+  typingTimers.delete(id);
+  const others = Object.fromEntries(Object.entries(b.typing).filter(([n]) => fold(n) !== fold(nick)));
+  if (state === 'done' || !TYPING_EXPIRY[state]) {
+    if (Object.keys(others).length !== Object.keys(b.typing).length) b.typing = others;
+    return;
+  }
+  b.typing = { ...others, [nick]: state };
+  typingTimers.set(
+    id,
+    setTimeout(() => {
+      typingTimers.delete(id);
+      setTyping(networkId, b, nick, 'done');
+    }, TYPING_EXPIRY[state]),
+  );
+}
+
 /** Adds or removes one person's emoji on a line, keeping first-seen order. */
 function applyReaction(line, nick, emoji, remove) {
   const same = (r) => r.emoji === emoji && fold(r.nick) === fold(nick);
@@ -255,7 +281,9 @@ export function applyEvent(ev) {
         n.online = [];
         n.replies = false;
         n.reactions = false;
+        n.typing = false;
         for (const b of Object.values(n.buffers)) {
+          b.typing = {};
           b.joined = false;
           b.users = [];
         }
@@ -267,6 +295,12 @@ export function applyEvent(ev) {
       if (!n) return;
       n.replies = ev.replies;
       n.reactions = ev.reactions;
+      n.typing = ev.typing;
+      break;
+    }
+    case 'typing': {
+      const b = ensureBuffer(ev.network, ev.buffer);
+      if (b) setTyping(ev.network, b, ev.nick, ev.state);
       break;
     }
     case 'reaction': {
@@ -356,6 +390,8 @@ export function applyEvent(ev) {
       const b = ensureBuffer(ev.network, ev.buffer);
       if (!b) return;
       pushLine(b, ev);
+      // Whoever just spoke has stopped typing.
+      if (ev.nick && !ev.history && isChat(ev)) setTyping(ev.network, b, ev.nick, 'done');
       const seen = isCurrent(ev.network, ev.buffer) && windowFocused();
       if (seen) markRead(ev.network, b);
       else if (isChat(ev) && !ev.own && ev.time > (b.readTime ?? 0)) {
@@ -389,6 +425,7 @@ export async function init() {
       n.online = net.online ?? [];
       n.replies = net.replies ?? false;
       n.reactions = net.reactions ?? false;
+      n.typing = net.typing ?? false;
       for (const ch of net.joined) ensureBuffer(n.id, ch).joined = true;
     }
     for (const info of snap.buffers) {
