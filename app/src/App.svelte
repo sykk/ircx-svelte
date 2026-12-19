@@ -30,7 +30,7 @@
     sortedBuffers,
   } from './state.svelte.js';
 
-  const COMMANDS = ['away', 'close', 'connect', 'invite', 'join', 'kick', 'me', 'mode', 'monitor', 'msg', 'nick', 'notice', 'part', 'query', 'quit', 'raw', 'topic', 'whois'];
+  const COMMANDS = ['away', 'back', 'close', 'connect', 'invite', 'join', 'kick', 'me', 'mode', 'monitor', 'msg', 'nick', 'notice', 'part', 'query', 'quit', 'raw', 'topic', 'whois'];
 
   let trusting = $state(false);
   let showSearch = $state(false);
@@ -351,7 +351,7 @@
       <header>
         <strong class="title">{label(buf.name)}</strong>
         {#if buf.topic}<span class="topic" title={buf.topic}><RichText text={buf.topic} /></span>{:else}<span class="topic"></span>{/if}
-        {#if net.nick}<span class="me">{net.nick}</span>{/if}
+        {#if net.nick}<span class="me" title={net.away ? 'The server has you marked away' : undefined}>{net.nick}{#if net.away}<em class="away">· away</em>{/if}</span>{/if}
         <button class="icon" class:on={showSearch} title="Search (Ctrl+F)" onclick={() => (showSearch = !showSearch)}>⌕</button>
         {#if buf.name !== SERVER_BUFFER}
           {@const level = notifyLevel(net.id, buf.name)}
@@ -679,6 +679,11 @@
   .me {
     color: var(--fg-faint);
     font-size: 12px;
+  }
+  .me .away {
+    margin-left: 4px;
+    font-style: normal;
+    color: var(--warn, var(--fg-muted));
   }
   .typing {
     min-height: 18px;

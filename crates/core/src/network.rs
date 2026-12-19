@@ -735,6 +735,12 @@ impl NetworkState {
                 ));
             }
             // RPL_TOPIC: <me> <channel> :<topic>
+            // RPL_UNAWAY / RPL_NOWAWAY: the core decides whether to show them.
+            "305" | "306" => out.push(CoreEvent::OwnAway {
+                network: self.id,
+                away: msg.command == "306",
+                text: p(1).unwrap_or_default().to_owned(),
+            }),
             "332" => {
                 if let (Some(chan), Some(topic)) = (p(1), p(2)) {
                     out.push(CoreEvent::Topic {
@@ -2317,6 +2323,22 @@ mod tests {
         let out = s.take_outgoing();
         assert_eq!(out[0].command, "NOTICE");
         assert!(out[0].params[1].starts_with("\x01VERSION ircx"));
+    }
+
+    #[test]
+    fn own_away_replies_become_events() {
+        let mut s = NetworkState::new(NetworkId(1), "me".into());
+        let ev = feed(&mut s, ":srv 306 me :You have been marked as being away");
+        assert!(lines(&ev).is_empty(), "the core decides whether to show it");
+        assert!(matches!(
+            &ev[..],
+            [CoreEvent::OwnAway { away: true, text, .. }] if text == "You have been marked as being away"
+        ));
+        let ev = feed(
+            &mut s,
+            ":srv 305 me :You are no longer marked as being away",
+        );
+        assert!(matches!(&ev[..], [CoreEvent::OwnAway { away: false, .. }]));
     }
 
     #[test]

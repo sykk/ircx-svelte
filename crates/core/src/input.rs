@@ -46,6 +46,8 @@ pub enum Action {
         add: bool,
         nicks: Vec<String>,
     },
+    /// `/away [reason]`: away with a reason, or back without one.
+    Away(Option<String>),
     /// `/monitor` alone: show the watch list.
     MonitorList,
     /// `/raw` or `/quote`: send the line as-is.
@@ -161,6 +163,8 @@ pub fn parse(line: &str) -> Result<Action, InputError> {
             }
         }
         "quit" | "disconnect" => Action::Quit(non_empty(args)),
+        "away" => Action::Away(non_empty(args)),
+        "back" => Action::Away(None),
         "raw" | "quote" => Action::Raw(need("raw", args)?),
         _ => Action::Unknown {
             command: cmd,
@@ -191,6 +195,12 @@ mod tests {
         assert_eq!(parse("hello").unwrap(), Action::Say("hello".into()));
         assert_eq!(parse("//slash").unwrap(), Action::Say("/slash".into()));
         assert_eq!(parse("/me waves").unwrap(), Action::Me("waves".into()));
+        assert_eq!(
+            parse("/away  lunch ").unwrap(),
+            Action::Away(Some("lunch".into()))
+        );
+        assert_eq!(parse("/away").unwrap(), Action::Away(None));
+        assert_eq!(parse("/back").unwrap(), Action::Away(None));
         assert_eq!(
             parse("/join #a key").unwrap(),
             Action::Join {

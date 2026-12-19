@@ -159,6 +159,8 @@ function ensureNetwork(info) {
       multiline: null,
       /** A soju account that can add and change networks right now. */
       bouncer: false,
+      /** The server has you marked away (your /away, or auto-away). */
+      away: false,
     };
     ensureBuffer(info.id, SERVER_BUFFER);
   } else {
@@ -432,6 +434,7 @@ export function applyEvent(ev) {
       if (ev.status.nick) n.nick = ev.status.nick;
       if (ev.status.state === 'connecting') n.untrusted = null;
       if (ev.status.state !== 'connected') {
+        n.away = false;
         n.online = [];
         n.replies = false;
         n.reactions = false;
@@ -521,6 +524,11 @@ export function applyEvent(ev) {
     case 'nick': {
       const n = app.networks[ev.network];
       if (n) n.nick = ev.nick;
+      break;
+    }
+    case 'ownAway': {
+      const n = app.networks[ev.network];
+      if (n) n.away = ev.away;
       break;
     }
     case 'joined': {
@@ -615,6 +623,7 @@ export async function init() {
       n.redaction = net.redaction ?? false;
       n.multiline = net.multiline ?? null;
       n.bouncer = net.bouncer ?? false;
+      n.away = net.away ?? false;
       for (const ch of net.joined) ensureBuffer(n.id, ch).joined = true;
     }
     for (const info of snap.buffers) {
@@ -640,4 +649,23 @@ if (typeof window !== 'undefined') {
     const b = currentBuffer();
     if (b) markRead(app.current.network, b);
   });
+}
+
+/** How often, at most, to tell the core you're using the window. Auto-away
+ *  goes by minutes, and coming back is always more than this after the last
+ *  report, so it's sent at once. */
+const ACTIVITY_EVERY_MS = 30_000;
+let lastActivity = 0;
+
+function activity() {
+  const now = Date.now();
+  if (now - lastActivity < ACTIVITY_EVERY_MS) return;
+  lastActivity = now;
+  invoke('activity').catch((e) => console.warn('activity failed', e));
+}
+
+if (typeof window !== 'undefined') {
+  for (const type of ['keydown', 'pointerdown', 'wheel', 'focus']) {
+    window.addEventListener(type, activity, { capture: true, passive: true });
+  }
 }

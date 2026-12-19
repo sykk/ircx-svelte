@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub use chat_plugins::{CommandSpec, Manifest, Permission, PluginInfo, Status as PluginStatus};
 pub use chat_store::{BufferInfo, StoredMessage};
@@ -30,8 +30,8 @@ use irc_client::proto::{Message, format, split};
 use irc_client::{Client, Config, Event, Sasl};
 use serde::Serialize;
 pub use settings::{
-    AppSettings, Appearance, NetworkForm, NetworkInfo, NetworkSettings, NotifyLevel, NotifyRule,
-    QuietHours,
+    AppSettings, Appearance, DEFAULT_AWAY_MESSAGE, NetworkForm, NetworkInfo, NetworkSettings,
+    NotifyLevel, NotifyRule, QuietHours,
 };
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
@@ -158,6 +158,8 @@ pub struct NetworkSnapshot {
     pub multiline: Option<MultilineLimits>,
     /// A soju account that can add and change networks right now.
     pub bouncer: bool,
+    /// The server has you marked away.
+    pub away: bool,
 }
 
 struct Net {
@@ -185,6 +187,22 @@ struct Net {
     client: Option<Client>,
     /// Set while a connection task runs; cancelling stops reconnects.
     cancel: Option<CancellationToken>,
+    /// The server has you marked away (RPL_NOWAWAY / RPL_UNAWAY).
+    away: bool,
+    /// The reason from your own /away. Auto-away leaves it alone, and it's
+    /// sent again after reconnecting.
+    manual_away: Option<String>,
+    /// Auto-away is set on the current connection.
+    auto_away: bool,
+    /// Away replies not to show: the ones auto-away (or a reconnect) caused.
+    quiet_away: u8,
+}
+
+/// When you last used ircx, for auto-away.
+struct Activity {
+    last: Instant,
+    /// Idle for longer than the "away after" setting.
+    idle: bool,
 }
 
 #[derive(Clone)]
@@ -200,6 +218,7 @@ struct Inner {
     app: Mutex<AppSettings>,
     plugins: chat_plugins::PluginHost,
     plugins_dir: Option<PathBuf>,
+    activity: Mutex<Activity>,
 }
 
 impl Core {
@@ -266,6 +285,10 @@ impl Core {
             app: Mutex::new(app),
             plugins,
             plugins_dir,
+            activity: Mutex::new(Activity {
+                last: Instant::now(),
+                idle: false,
+            }),
         });
         plugins::serve_requests(Arc::downgrade(&inner), requests);
         Ok(Self { inner })
@@ -331,6 +354,101 @@ impl Core {
         self.inner.store.set_setting(APP_SETTINGS_KEY, &json)?;
         *self.inner.app.lock().unwrap() = settings.clone();
         Ok(settings)
+    }
+
+    /// Notes that you used ircx: typed, clicked, scrolled or came back to
+    /// the window. Coming back from auto-away tells the networks.
+    pub fn activity(&self) {
+        let was_idle = {
+            let mut a = self.inner.activity.lock().unwrap();
+            a.last = Instant::now();
+            std::mem::replace(&mut a.idle, false)
+        };
+        if was_idle {
+            self.set_auto_away(false);
+        }
+    }
+
+    /// Goes auto-away once you've been idle for the "away after" time, and
+    /// comes back if that's turned off. Call it every few seconds.
+    pub fn check_idle(&self) {
+        self.check_idle_at(Instant::now());
+    }
+
+    /// [`Core::check_idle`] as of `now`.
+    pub fn check_idle_at(&self, now: Instant) {
+        let after = self.inner.app.lock().unwrap().away_after;
+        let change = {
+            let mut a = self.inner.activity.lock().unwrap();
+            let idle = after.is_some_and(|minutes| {
+                now.saturating_duration_since(a.last)
+                    >= Duration::from_secs(u64::from(minutes) * 60)
+            });
+            (idle != a.idle).then(|| {
+                a.idle = idle;
+                idle
+            })
+        };
+        if let Some(idle) = change {
+            self.set_auto_away(idle);
+        }
+    }
+
+    /// Whether auto-away is on (you've been idle long enough).
+    pub fn is_idle(&self) -> bool {
+        self.inner.activity.lock().unwrap().idle
+    }
+
+    /// Tells connected networks you're away (or back), except where you
+    /// set away yourself.
+    fn set_auto_away(&self, away: bool) {
+        let ids: Vec<NetworkId> = self.nets().keys().copied().collect();
+        for id in ids {
+            let _ = self.with_net(id, |n| {
+                let Some(client) = n.client.clone() else {
+                    return;
+                };
+                if away && n.manual_away.is_none() && !n.auto_away {
+                    let reason = n
+                        .settings
+                        .away_message
+                        .clone()
+                        .unwrap_or_else(|| DEFAULT_AWAY_MESSAGE.to_owned());
+                    if client.send(Message::new("AWAY", [reason])).is_ok() {
+                        n.auto_away = true;
+                        n.quiet_away += 1;
+                    }
+                } else if !away && n.auto_away {
+                    n.auto_away = false;
+                    if client
+                        .send(Message::new("AWAY", Vec::<String>::new()))
+                        .is_ok()
+                    {
+                        n.quiet_away += 1;
+                    }
+                }
+            });
+        }
+    }
+
+    /// After (re)connecting the server has forgotten you were away: say so again.
+    fn away_after_registering(&self, id: NetworkId, client: &Client) {
+        let idle = self.is_idle();
+        let _ = self.with_net(id, |n| {
+            let reason = match &n.manual_away {
+                Some(reason) => reason.clone(),
+                None if idle => n
+                    .settings
+                    .away_message
+                    .clone()
+                    .unwrap_or_else(|| DEFAULT_AWAY_MESSAGE.to_owned()),
+                None => return,
+            };
+            if client.send(Message::new("AWAY", [reason])).is_ok() {
+                n.auto_away = n.manual_away.is_none();
+                n.quiet_away += 1;
+            }
+        });
     }
 
     /// Starts or stops watching `nick` with MONITOR on this network.
@@ -455,6 +573,7 @@ impl Core {
                 redaction,
                 multiline,
                 bouncer,
+                away,
             ) = self.with_net(id, |n| {
                 (
                     n.status.clone(),
@@ -468,6 +587,7 @@ impl Core {
                     n.redaction,
                     n.multiline,
                     n.bouncer,
+                    n.away,
                 )
             })?;
             networks.push(NetworkSnapshot {
@@ -483,6 +603,7 @@ impl Core {
                 redaction,
                 multiline,
                 bouncer,
+                away,
             });
         }
         let store = self.inner.store.clone();
@@ -754,7 +875,10 @@ impl Core {
                         .with_history(resume, queries);
                     while let Some(event) = events.recv().await {
                         match &event {
-                            Event::Registered { .. } => attempt = 0,
+                            Event::Registered { .. } => {
+                                attempt = 0;
+                                self.away_after_registering(id, &client);
+                            }
                             Event::StsUpgrade { port } => sts_port = Some(*port),
                             Event::CapsEnabled(caps) | Event::CapsDisabled(caps) => {
                                 let on = matches!(event, Event::CapsEnabled(_));
@@ -792,6 +916,9 @@ impl Core {
                     }
                     let _ = self.with_net(id, |n| {
                         n.client = None;
+                        n.away = false;
+                        n.auto_away = false;
+                        n.quiet_away = 0;
                         n.chathistory = false;
                         n.read_markers = false;
                         n.replies = false;
@@ -941,6 +1068,22 @@ impl Core {
 
     /// Updates bookkeeping for an event, stores lines, and forwards it.
     fn process(&self, id: NetworkId, mut event: CoreEvent) {
+        if let CoreEvent::OwnAway { away, text, .. } = &event {
+            let quiet = self
+                .with_net(id, |n| {
+                    n.away = *away;
+                    let quiet = n.quiet_away > 0;
+                    n.quiet_away = n.quiet_away.saturating_sub(1);
+                    quiet
+                })
+                .unwrap_or(false);
+            let line = (!quiet).then(|| server_line(id, LineKind::Server, text.clone()));
+            self.emit(event);
+            if let Some(line) = line {
+                self.process(id, line);
+            }
+            return;
+        }
         if let CoreEvent::ReadMarker { buffer, time, .. } = &event
             && !self.sync_read_marker(id, buffer, *time)
         {
@@ -1103,6 +1246,7 @@ impl Core {
         text: &str,
         reply_to: Option<&str>,
     ) -> Result<()> {
+        self.activity();
         let action = input::parse(text)?;
         self.act(id, buffer, action, reply_to, true)
     }
@@ -1332,6 +1476,17 @@ impl Core {
             }
             Action::Raw(line) => {
                 send(Message::parse(&line).map_err(|e| CoreError::BadRaw(e.to_string()))?)?
+            }
+            Action::Away(reason) => {
+                send(Message::new(
+                    "AWAY",
+                    reason.iter().cloned().collect::<Vec<_>>(),
+                ))?;
+                // Yours to set and clear: auto-away won't touch it.
+                let _ = self.with_net(id, |n| {
+                    n.manual_away = reason;
+                    n.auto_away = false;
+                });
             }
             Action::Unknown { command, args } => {
                 let line = format!("{} {args}", command.to_ascii_uppercase());
@@ -1614,6 +1769,10 @@ impl Net {
             bouncer: false,
             client: None,
             cancel: None,
+            away: false,
+            manual_away: None,
+            auto_away: false,
+            quiet_away: 0,
         }
     }
 }

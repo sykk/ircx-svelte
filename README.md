@@ -35,7 +35,10 @@ only with the permissions you allow in Settings → Plugins; see
 [docs/plugins](docs/plugins/README.md) and the [Dice](plugins/dice) example. Notification
 levels: each conversation, or a whole network, can notify for every message, highlights only,
 or nothing (muted: no notifications or highlight badge, though unread counts still rise). Set
-them from the bell in a conversation's header or in Settings → Notifications.
+them from the bell in a conversation's header or in Settings → Notifications. Away after
+idle: after the time you choose in Settings → Notifications, every network is told you're
+away (with the away message in its own settings) and using ircx brings you back; an away
+you set with `/away reason` is left alone, survives reconnects and ends with `/back`.
 
 ## Layout
 
@@ -129,4 +132,3 @@ openssl req -x509 -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 
 
 Phase 3, continued: more plugin hooks (raw lines, timers, notifications, link previews),
 per-channel grants, scripting, and a plugin SDK.
-Also from ircx-old: away after idle.

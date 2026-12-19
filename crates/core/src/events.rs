@@ -144,6 +144,12 @@ pub enum CoreEvent {
         network: NetworkId,
         buffer: String,
     },
+    /// The server confirmed you're away, or back (RPL_NOWAWAY / RPL_UNAWAY).
+    OwnAway {
+        network: NetworkId,
+        away: bool,
+        text: String,
+    },
     /// The full member list of a channel, sorted for display.
     Users {
         network: NetworkId,

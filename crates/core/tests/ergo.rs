@@ -1228,3 +1228,129 @@ async fn a_plugin_answers_in_a_channel() {
     core.disconnect(alice, None).unwrap();
     core.disconnect(bob, None).unwrap();
 }
+
+/// Asks `watcher` for a WHOIS of `nick` and waits for its away line.
+async fn whois(
+    watcher: &Core,
+    w: NetworkId,
+    watched: &mut Receiver<CoreEvent>,
+    nick: &str,
+    want: &str,
+) {
+    watcher
+        .input(w, SERVER_BUFFER, &format!("/whois {nick}"))
+        .unwrap();
+    wait_for(watched, want, |e| {
+        matches!(e, CoreEvent::Line(l) if l.network == w && l.text.starts_with(nick) && l.text.ends_with(want))
+    })
+    .await;
+}
+
+/// Waits for `want` on `events`, collecting every line seen on the way.
+async fn collect_until(
+    events: &mut Receiver<CoreEvent>,
+    what: &str,
+    seen: &mut Vec<chat_core::Line>,
+    mut want: impl FnMut(&CoreEvent) -> bool,
+) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let e = tokio::time::timeout_at(deadline, events.recv())
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
+            .expect("event stream closed");
+        if let CoreEvent::Line(l) = &e {
+            seen.push(l.clone());
+        }
+        if want(&e) {
+            return;
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs a local Ergo server (scripts/ergo.sh)"]
+async fn away_after_idle() {
+    let id = unique();
+    let idle_nick = format!("idl{id}");
+    let (host, port) = addr();
+
+    // Two cores, so the observer's typing isn't activity for the idle one.
+    let core = Core::in_memory();
+    let mut events = core.subscribe();
+    core.set_app_settings(chat_core::AppSettings {
+        away_after: Some(1),
+        ..core.app_settings()
+    })
+    .unwrap();
+    let mut settings = NetworkSettings::new(host, port, false, &idle_nick);
+    settings.away_message = Some("lunch break".into());
+    let a = core
+        .add_network(NetworkForm {
+            settings,
+            sasl_password: None,
+            server_password: None,
+        })
+        .await
+        .unwrap()
+        .id;
+    wait_for(&mut events, "connected", connected(a)).await;
+
+    let watcher = Core::in_memory();
+    let mut watched = watcher.subscribe();
+    let w = connect(&watcher, &format!("obs{id}"), &[], None).await;
+    wait_for(&mut watched, "observer connected", connected(w)).await;
+    let own_away = |want: bool| move |e: &CoreEvent| matches!(e, CoreEvent::OwnAway { network, away, .. } if *network == a && *away == want);
+    let mut seen = Vec::new();
+
+    // Not idle long enough: nothing happens.
+    core.check_idle_at(std::time::Instant::now() + Duration::from_secs(30));
+    assert!(!core.is_idle());
+    // Idle: away with the network's own message, without a line about it.
+    core.check_idle_at(std::time::Instant::now() + Duration::from_secs(61));
+    assert!(core.is_idle());
+    collect_until(&mut events, "auto-away", &mut seen, own_away(true)).await;
+    whois(&watcher, w, &mut watched, &idle_nick, "lunch break").await;
+    assert!(
+        core.snapshot().await.unwrap().networks[0].away,
+        "the snapshot knows"
+    );
+
+    // Typing brings you back first (quietly), then /away sets your own.
+    core.input(a, SERVER_BUFFER, "/away gone fishing").unwrap();
+    collect_until(&mut events, "back", &mut seen, own_away(false)).await;
+    collect_until(&mut events, "manual away", &mut seen, |e| {
+        matches!(e, CoreEvent::Line(l) if l.network == a && l.text.contains("marked as being away"))
+    })
+    .await;
+    let away_lines = seen
+        .iter()
+        .filter(|l| l.text.contains("marked as being away"))
+        .count();
+    assert_eq!(away_lines, 1, "only your own /away is shown: {seen:#?}");
+
+    // Idle and back again: your own away is left alone.
+    core.check_idle_at(std::time::Instant::now() + Duration::from_secs(61));
+    core.activity();
+    whois(&watcher, w, &mut watched, &idle_nick, "gone fishing").await;
+
+    // It's sent again when the connection drops and comes back.
+    core.input(a, SERVER_BUFFER, "/raw QUIT :dropping").unwrap();
+    let mut dropped = false;
+    collect_until(&mut events, "reconnected", &mut Vec::new(), |e| {
+        if matches!(e, CoreEvent::Status { network, status: Status::Reconnecting { .. } } if *network == a) {
+            dropped = true;
+        }
+        dropped && connected(a)(e)
+    })
+    .await;
+    whois(&watcher, w, &mut watched, &idle_nick, "gone fishing").await;
+
+    // /back clears it.
+    core.input(a, SERVER_BUFFER, "/back").unwrap();
+    wait_for(&mut events, "back for good", own_away(false)).await;
+    assert!(!core.snapshot().await.unwrap().networks[0].away);
+
+    core.disconnect(a, None).unwrap();
+    watcher.disconnect(w, None).unwrap();
+}

@@ -31,6 +31,7 @@
     serverPassword: '',
     autoconnect: s?.autoconnect ?? true,
     channels: (s?.channels ?? []).join(' '),
+    awayMessage: s?.awayMessage ?? '',
   });
   let clearSasl = $state(false);
   let clearServer = $state(false);
@@ -61,6 +62,7 @@
       saslUsername: form.saslUsername || null,
       autoconnect: form.autoconnect,
       channels: form.channels.split(/[\s,]+/).filter(Boolean),
+      awayMessage: form.awayMessage || null,
     };
     const payload = {
       settings,
@@ -132,6 +134,8 @@
     <label class="field"><span>Real name <em>(optional)</em></span><input bind:value={form.realname} placeholder="Same as nickname" /></label>
     <label class="field"><span>Channels to join</span><input bind:value={form.channels} placeholder="#one #two" /></label>
     <p class="note">Channels you join or leave are added to or removed from this list automatically.</p>
+    <label class="field"><span>Away message <em>(optional)</em></span><input bind:value={form.awayMessage} placeholder="Away from the keyboard" /></label>
+    <p class="note">What this network is told when you go away after being idle (Settings → Notifications).</p>
   </section>
 
   <section class="group">
