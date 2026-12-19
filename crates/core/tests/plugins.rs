@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use chat_core::secrets::MemorySecrets;
 use chat_core::{
-    Core, CoreError, CoreEvent, NetworkForm, NetworkId, NetworkSettings, Permission, PluginStatus,
+    Core, CoreError, CoreEvent, NetworkForm, NetworkId, NetworkSettings, Permission, PluginPlace,
+    PluginScope, PluginStatus,
 };
 use chat_store::Store;
 use tokio::sync::broadcast::Receiver;
@@ -196,4 +197,75 @@ async fn plugins_install_from_a_folder_and_remove_with_their_data() {
     core.set_plugin("counter", true).unwrap();
     core.input(id, "#test", "/count").unwrap();
     shown(&mut events, "count is 1").await;
+}
+
+#[tokio::test]
+async fn where_a_plugin_acts_is_remembered() {
+    let dir = tempfile::tempdir().unwrap();
+    guest::install(
+        &dir.path().join("plugins"),
+        "test",
+        &guest::manifest(&["storage"]),
+    );
+    let core = open(dir.path());
+    let a = add_network(&core).await;
+    let b = add_network(&core).await;
+    let only = |places: &[(NetworkId, Option<&str>)]| PluginScope::Only {
+        places: places
+            .iter()
+            .map(|(n, b)| PluginPlace {
+                network: n.0,
+                buffer: b.map(str::to_owned),
+            })
+            .collect(),
+    };
+
+    // Chosen while it's off; kept when it's turned on.
+    core.set_plugin_scope("test", only(&[(a, Some("#test")), (b, None)]))
+        .unwrap();
+    core.set_plugin("test", true).unwrap();
+    let mut events = core.subscribe();
+    core.input(a, "#test", "/count").unwrap();
+    shown(&mut events, "count is 1").await;
+    let refused = core.input(a, "#other", "/count").unwrap_err().to_string();
+    assert!(refused.contains("isn't allowed here"), "{refused}");
+    assert!(matches!(
+        core.set_plugin_scope("test", only(&[(NetworkId(999), None)])),
+        Err(CoreError::Invalid(_))
+    ));
+    drop(core);
+
+    // Next time, the same.
+    let core = open(dir.path());
+    restored(&core, PluginStatus::On).await;
+    assert_eq!(
+        core.plugins()[0].scope,
+        only(&[(a, Some("#test")), (b, None)])
+    );
+    assert!(core.input(a, "#other", "/count").is_err());
+
+    // A removed network goes from it.
+    core.remove_network(b).await.unwrap();
+    assert_eq!(core.plugins()[0].scope, only(&[(a, Some("#test"))]));
+    // Everywhere again forgets the list, and it runs anywhere.
+    core.set_plugin_scope("test", PluginScope::Everywhere)
+        .unwrap();
+    core.input(a, "#other", "/count").unwrap();
+    let mut events = core.subscribe();
+    core.input(a, "#test", "/count").unwrap();
+    shown(&mut events, "count is 3").await;
+    drop(core);
+    let core = open(dir.path());
+    restored(&core, PluginStatus::On).await;
+    assert_eq!(core.plugins()[0].scope, PluginScope::Everywhere);
+
+    // Removing the plugin forgets its scope too.
+    core.set_plugin_scope("test", only(&[(a, None)])).unwrap();
+    core.remove_plugin("test").unwrap();
+    guest::install(
+        &dir.path().join("plugins"),
+        "test",
+        &guest::manifest(&["storage"]),
+    );
+    assert_eq!(core.plugins()[0].scope, PluginScope::Everywhere);
 }

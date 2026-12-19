@@ -49,6 +49,21 @@ always win, so pick a name ircx doesn't use.
 Without a permission, the matching call returns an error and the matching hook isn't
 called. `log` and `show` (a line only you see) need none.
 
+## Where it can act
+
+Besides permissions, the user chooses where a plugin acts: everywhere (the default), or
+only in some conversations and whole networks. Outside those places:
+
+- `on-message` isn't called, and `on-outgoing` isn't called for text sent there.
+- Its /commands are refused with a message saying so, and `on-command` isn't called.
+- `send-message` and `send-notice` to a target there return an error, and `show` there
+  does nothing. A network's server buffer counts as in scope only when the whole network is.
+- `send-raw` works only on a network that's in scope, whole or through one of its
+  conversations, since a raw line can't be held to one conversation.
+
+So handle errors from sending, even with `messages:send` granted. The choice can change
+while the plugin runs, and applies at once.
+
 ## Writing one in Rust
 
 [`plugins/dice`](../../plugins/dice) is a complete example. In short:

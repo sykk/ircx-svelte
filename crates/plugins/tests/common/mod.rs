@@ -53,7 +53,7 @@ pub fn manifest(permissions: &[&str]) -> String {
     format!(
         r#"{{"name":"Test","api":"0.1","permissions":[{}],
             "commands":[{{"name":"say"}},{{"name":"raw"}},{{"name":"count"}},{{"name":"warn"}},
-                        {{"name":"spin"}},{{"name":"crash"}},{{"name":"fail"}}]}}"#,
+                        {{"name":"spin"}},{{"name":"crash"}},{{"name":"fail"}},{{"name":"tell"}}]}}"#,
         permissions.join(",")
     )
 }

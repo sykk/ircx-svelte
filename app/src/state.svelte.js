@@ -66,9 +66,19 @@ export async function reloadPlugins() {
   }
 }
 
-/** The /commands of plugins that are on. */
-export const pluginCommands = () =>
-  app.plugins.filter((p) => p.status === 'on').flatMap((p) => p.manifest?.commands.map((c) => c.name) ?? []);
+/** Whether a plugin may act in this conversation (chat_plugins::Scope). */
+export function pluginAllowed(p, network, buffer) {
+  if (p.scope?.kind !== 'only') return true;
+  return p.scope.places.some(
+    (pl) => pl.network === network && (pl.buffer == null || (buffer !== SERVER_BUFFER && fold(pl.buffer) === fold(buffer))),
+  );
+}
+
+/** The /commands of plugins that are on, and allowed in this conversation if given. */
+export const pluginCommands = (network = null, buffer = null) =>
+  app.plugins
+    .filter((p) => p.status === 'on' && (network == null || pluginAllowed(p, network, buffer)))
+    .flatMap((p) => p.manifest?.commands.map((c) => c.name) ?? []);
 
 /** A nick's colour, or null when nick colours are off. */
 export const nickTint = (nick) => (app.appearance.nickColors ? nickColor(nick) : null);

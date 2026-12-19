@@ -24,6 +24,10 @@ impl Guest for TestPlugin {
         match name.as_str() {
             "say" => host::send_message(c.network, &c.buffer, &args),
             "raw" => host::send_raw(c.network, &args),
+            "tell" => {
+                let (target, text) = args.split_once(' ').unwrap_or((&args, ""));
+                host::send_message(c.network, target, text)
+            }
             "count" => {
                 let n: u64 = host::storage_get("count")?
                     .and_then(|v| v.parse().ok())

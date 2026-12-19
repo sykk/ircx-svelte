@@ -32,7 +32,8 @@ sample conversation as you change them. Themes are folders of CSS custom propert
 see [docs/themes](docs/themes/README.md). Plugins: sandboxed WebAssembly components
 that can add /commands, read and send messages, change what you send and keep data, each
 only with the permissions you allow in Settings → Plugins; see
-[docs/plugins](docs/plugins/README.md) and the [Dice](plugins/dice) example. Notification
+[docs/plugins](docs/plugins/README.md) and the [Dice](plugins/dice) example. Each plugin can
+be allowed everywhere or only in the conversations and networks you choose. Notification
 levels: each conversation, or a whole network, can notify for every message, highlights only,
 or nothing (muted: no notifications or highlight badge, though unread counts still rise). Set
 them from the bell in a conversation's header or in Settings → Notifications. Away after
@@ -131,4 +132,4 @@ openssl req -x509 -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 
 ## What's next
 
 Phase 3, continued: more plugin hooks (raw lines, timers, notifications, link previews),
-per-channel grants, scripting, and a plugin SDK.
+scripting, and a plugin SDK.
