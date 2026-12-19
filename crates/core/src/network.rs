@@ -10,7 +10,7 @@ use crate::events::{CoreEvent, Line, LineKind, NetworkId, SERVER_BUFFER, Status,
 
 /// Token we put in our automatic WHOX queries so we can recognise the replies.
 const WHOX_TOKEN: &str = "42";
-const CLIENT_VERSION: &str = concat!("ircclient ", env!("CARGO_PKG_VERSION"));
+const CLIENT_VERSION: &str = concat!("ircx ", env!("CARGO_PKG_VERSION"));
 
 #[derive(Debug, Default)]
 struct Channel {
@@ -33,6 +33,9 @@ pub(crate) struct NetworkState {
     quitting: bool,
     /// Messages to send to the server (WHO after joining, CTCP replies).
     outgoing: Vec<Message>,
+    /// Nicks to MONITOR once registration (the MOTD) is done.
+    monitor: Vec<String>,
+    monitor_sent: bool,
 }
 
 impl NetworkState {
@@ -46,6 +49,32 @@ impl NetworkState {
             auto_who: HashSet::new(),
             quitting: false,
             outgoing: Vec::new(),
+            monitor: Vec::new(),
+            monitor_sent: false,
+        }
+    }
+
+    /// Nicks to watch with MONITOR on this connection.
+    pub(crate) fn with_monitor(mut self, nicks: Vec<String>) -> Self {
+        self.monitor = nicks;
+        self
+    }
+
+    /// Sends `MONITOR +` for the watch list, if the server supports it.
+    fn send_monitor(&mut self, out: &mut Vec<CoreEvent>) {
+        if self.monitor_sent || self.monitor.is_empty() {
+            return;
+        }
+        self.monitor_sent = true;
+        if self.isupport.get("MONITOR").is_none() {
+            out.push(self.server_line(
+                LineKind::Server,
+                "This server doesn't support MONITOR, so watched nicks won't show as online".into(),
+            ));
+            return;
+        }
+        for chunk in monitor_commands('+', &self.monitor) {
+            self.outgoing.push(chunk);
         }
     }
 
@@ -96,9 +125,12 @@ impl NetworkState {
                     format!("Capabilities removed: {}", caps.join(" ")),
                 ));
             }
-            Event::SaslSucceeded { account } => {
+            Event::SaslSucceeded { account, mechanism } => {
                 let who = account.unwrap_or_else(|| "your account".into());
-                out.push(self.server_line(LineKind::Server, format!("Logged in as {who} (SASL)")));
+                out.push(self.server_line(
+                    LineKind::Server,
+                    format!("Logged in as {who} ({mechanism})"),
+                ));
             }
             Event::SaslFailed { reason } => {
                 out.push(self.server_line(LineKind::Error, format!("SASL login failed: {reason}")));
@@ -424,6 +456,41 @@ impl NetworkState {
                 }
             }
             "005" => self.isupport.apply(&msg),
+            // End of MOTD / no MOTD: registration is done.
+            "376" | "422" => {
+                self.default_line(&msg, out);
+                self.send_monitor(out);
+            }
+            // RPL_MONONLINE / RPL_MONOFFLINE: <me> :target[!user@host][,target...]
+            "730" | "731" => {
+                let online = msg.command == "730";
+                for target in msg
+                    .trailing()
+                    .unwrap_or("")
+                    .split(',')
+                    .filter(|t| !t.is_empty())
+                {
+                    let nick = target.split('!').next().unwrap_or(target).to_owned();
+                    let state = if online { "online" } else { "offline" };
+                    out.push(self.server_line(LineKind::Server, format!("{nick} is {state}")));
+                    out.push(CoreEvent::Presence {
+                        network: self.id,
+                        nick,
+                        online,
+                    });
+                }
+            }
+            // ERR_MONLISTFULL: <me> <limit> <targets> :Monitor list is full.
+            "734" => {
+                let limit = p(1).unwrap_or("?");
+                out.push(self.server_line(
+                    LineKind::Error,
+                    format!(
+                        "Can't watch {}: the server allows {limit} watched nicks",
+                        p(2).unwrap_or("more nicks")
+                    ),
+                ));
+            }
             "CAP" | "PING" | "PONG" | "BATCH" | "ACK" => {}
             // Standard replies: FAIL/WARN/NOTE <command> <code> [context...] :<description>
             "FAIL" | "WARN" | "NOTE" => {
@@ -726,6 +793,46 @@ impl NetworkState {
     }
 }
 
+/// `MONITOR +/- a,b,c` commands for `nicks`, split to stay well under the line limit.
+pub(crate) fn monitor_commands(sign: char, nicks: &[String]) -> Vec<Message> {
+    let mut out = Vec::new();
+    let mut batch = String::new();
+    for nick in nicks {
+        if !batch.is_empty() && batch.len() + nick.len() + 1 > 400 {
+            out.push(Message::new(
+                "MONITOR",
+                [sign.to_string(), std::mem::take(&mut batch)],
+            ));
+        }
+        if !batch.is_empty() {
+            batch.push(',');
+        }
+        batch.push_str(nick);
+    }
+    if !batch.is_empty() {
+        out.push(Message::new("MONITOR", [sign.to_string(), batch]));
+    }
+    out
+}
+
+/// Whether `text` (formatting stripped) contains `word` as a whole word or
+/// phrase, ignoring case.
+pub(crate) fn contains_word(text: &str, word: &str) -> bool {
+    let hay: Vec<char> = format::strip(text).to_lowercase().chars().collect();
+    let needle: Vec<char> = word.trim().to_lowercase().chars().collect();
+    if needle.is_empty() || hay.len() < needle.len() {
+        return false;
+    }
+    let boundary = |c: char| !c.is_alphanumeric() && c != '_';
+    (0..=hay.len() - needle.len()).any(|i| {
+        hay[i..i + needle.len()] == needle[..]
+            && (i == 0 || boundary(hay[i - 1]) || boundary(needle[0]))
+            && hay
+                .get(i + needle.len())
+                .is_none_or(|c| boundary(*c) || boundary(needle[needle.len() - 1]))
+    })
+}
+
 pub(crate) fn server_line(network: NetworkId, kind: LineKind, text: String) -> CoreEvent {
     CoreEvent::Line(Line {
         network,
@@ -800,6 +907,71 @@ mod tests {
             ),
             _ => None,
         })
+    }
+
+    #[test]
+    fn monitor_after_motd_and_presence() {
+        let mut s = NetworkState::new(NetworkId(1), "me".into())
+            .with_monitor(vec!["alice".into(), "bob".into()]);
+        feed(&mut s, ":srv 005 me MONITOR=100 :are supported");
+        assert!(
+            s.take_outgoing().is_empty(),
+            "waits for the end of the MOTD"
+        );
+        feed(&mut s, ":srv 376 me :End of MOTD");
+        let out: Vec<String> = s.take_outgoing().iter().map(|m| m.to_string()).collect();
+        assert_eq!(out, ["MONITOR + alice,bob"]);
+        feed(&mut s, ":srv 422 me :No MOTD");
+        assert!(s.take_outgoing().is_empty(), "sent once");
+
+        let ev = feed(&mut s, ":srv 730 me :alice!a@host,bob!b@host");
+        let presence: Vec<(String, bool)> = ev
+            .iter()
+            .filter_map(|e| match e {
+                CoreEvent::Presence { nick, online, .. } => Some((nick.clone(), *online)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(presence, [("alice".into(), true), ("bob".into(), true)]);
+        let ev = feed(&mut s, ":srv 731 me :alice");
+        assert!(
+            ev.iter()
+                .any(|e| matches!(e, CoreEvent::Presence { online: false, .. }))
+        );
+    }
+
+    #[test]
+    fn monitor_unsupported_says_so() {
+        let mut s = NetworkState::new(NetworkId(1), "me".into()).with_monitor(vec!["alice".into()]);
+        let ev = feed(&mut s, ":srv 422 me :No MOTD");
+        assert!(s.take_outgoing().is_empty());
+        assert!(
+            lines(&ev)
+                .iter()
+                .any(|(_, _, t)| t.contains("doesn't support MONITOR"))
+        );
+    }
+
+    #[test]
+    fn monitor_commands_split() {
+        let nicks: Vec<String> = (0..100).map(|i| format!("nickname{i:03}")).collect();
+        let cmds = monitor_commands('+', &nicks);
+        assert!(cmds.len() > 1);
+        assert!(cmds.iter().all(|m| m.to_string().len() < 450));
+        let total: usize = cmds.iter().map(|m| m.params[1].split(',').count()).sum();
+        assert_eq!(total, 100);
+    }
+
+    #[test]
+    fn highlight_words_match_whole_words() {
+        assert!(contains_word("I like Pineapple!", "pineapple"));
+        assert!(contains_word("\x02rust\x02 is fun", "rust"));
+        assert!(contains_word("ask the release team", "release team"));
+        assert!(!contains_word("pineapples", "pineapple"));
+        assert!(!contains_word("trusty", "rust"));
+        assert!(contains_word("ping @ops now", "@ops"));
+        assert!(contains_word("Ünïcode café", "café"));
+        assert!(!contains_word("anything", " "));
     }
 
     fn joined_state() -> NetworkState {
@@ -962,7 +1134,7 @@ mod tests {
         feed(&mut s, ":bob!b@h PRIVMSG me :\x01VERSION\x01");
         let out = s.take_outgoing();
         assert_eq!(out[0].command, "NOTICE");
-        assert!(out[0].params[1].starts_with("\x01VERSION ircclient"));
+        assert!(out[0].params[1].starts_with("\x01VERSION ircx"));
     }
 
     #[test]

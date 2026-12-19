@@ -1,18 +1,21 @@
-# ircclient (working name)
+# ircx
 
 A modern desktop IRC client in Rust: full IRCv3, plugins, and (later) voice/video.
 
 **Status: Phase 1 (daily driver).** Saved networks with passwords in the system keyring,
 automatic reconnect, searchable history in SQLite, IRCv3 Tier 1 (away/account tracking,
-WHOX, STS, mode tracking, standard replies), IRC colors and links, notifications for
-highlights, and a tray icon. Tested against [Ergo](https://github.com/ergochat/ergo).
+WHOX, STS, MONITOR, mode tracking, standard replies), SASL SCRAM-SHA-256 / EXTERNAL /
+PLAIN, client certificates (CertFP), trusting self-signed server certificates by
+fingerprint, IRC colors and links, highlight words, notifications and a tray icon.
+Tested against [Ergo](https://github.com/ergochat/ergo).
 
 ## Layout
 
 ```
 crates/
   irc-proto/    Parse/serialize IRC lines, tags, CAP lists, ISUPPORT, formatting. No I/O.
-  irc-client/   One connection: TCP/TLS, CAP LS 302, SASL PLAIN, STS, PING, nick collisions.
+  irc-client/   One connection: TCP/TLS, certificate pinning, client certs, CAP LS 302,
+                SASL (SCRAM-SHA-256, EXTERNAL, PLAIN), STS, PING, nick collisions.
   store/        (chat-store) SQLite: saved networks, history, FTS5 search. Batched writes.
   core/         (chat-core) Networks, reconnects, keyring, channel state, /commands, event bus.
 app/            Svelte UI (src/) + Tauri shell (src-tauri/)
@@ -54,16 +57,27 @@ cargo test -p chat-core --test ergo -- --ignored --test-threads=1  # against loc
 cargo clippy --all-targets -- -D warnings
 ```
 
-Data lives in the OS data folder (`~/.local/share/dev.ircclient.desktop` on Linux);
+Data lives in the OS data folder (`~/.local/share/io.github.sykk.ircx` on Linux);
 passwords live in the system keyring.
 
 ## Shortcuts
 
 Tab completes nicks, channels and /commands · Alt+↑/↓ switches buffers · Ctrl+F searches ·
-Shift+Enter adds a line · click a nick to mention, double-click to message.
+Ctrl+, opens settings · Shift+Enter adds a line · click a nick to mention, double-click to
+message · `/monitor +nick` watches someone (online dot in the sidebar).
+
+## Client certificates (CertFP)
+
+Make a certificate and point a network's **Client certificate** setting at it. Networks
+that support it then log you in with SASL EXTERNAL, no password needed (register the
+certificate with the network's NickServ first, e.g. `/msg NickServ CERT ADD`):
+
+```bash
+openssl req -x509 -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1825 -subj /CN=ircx -keyout ircx.pem -out ircx.pem
+```
 
 ## What's next
 
-Phase 1 leftovers: SASL EXTERNAL/SCRAM, certificate pinning (instead of turning
-verification off), MONITOR, per-network highlight words, settings UI for notifications.
 Phase 2: chathistory, read markers, replies/reactions, typing, redaction, multiline, soju.
+Also from ircx-old: per-conversation notification levels, away after idle, Appearance
+settings (themes).

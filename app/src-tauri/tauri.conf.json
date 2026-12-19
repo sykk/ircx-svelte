@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "ircclient",
+  "productName": "ircx",
   "version": "0.1.0",
-  "identifier": "dev.ircclient.desktop",
+  "identifier": "io.github.sykk.ircx",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:5173",
@@ -13,7 +13,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "ircclient",
+        "title": "ircx",
         "width": 1100,
         "height": 720,
         "minWidth": 640,

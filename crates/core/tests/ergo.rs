@@ -4,7 +4,8 @@
 //!
 //!     cargo test -p chat-core --test ergo -- --ignored --test-threads=1
 //!
-//! Set `ERGO_ADDR` (default `127.0.0.1:6667`) to use another server.
+//! Set `ERGO_ADDR` (default `127.0.0.1:6667`) and `ERGO_TLS_ADDR` (default
+//! `127.0.0.1:6697`, a self-signed certificate) to use another server.
 
 use std::time::Duration;
 
@@ -188,8 +189,9 @@ async fn register_then_log_in_with_sasl() {
 
     // Reconnect and log in with SASL PLAIN.
     let second = connect(&core, &format!("{nick}x"), &[], Some((&nick, &password))).await;
+    // Ergo offers SCRAM-SHA-256, so that's what we use (the password never crosses the wire).
     wait_for(&mut events, "SASL success", |e| {
-        matches!(e, CoreEvent::Line(l) if l.network == second && l.text.starts_with("Logged in as"))
+        matches!(e, CoreEvent::Line(l) if l.network == second && l.text.starts_with("Logged in as") && l.text.ends_with("(SCRAM-SHA-256)"))
     })
     .await;
     core.disconnect(second, None).unwrap();
@@ -231,4 +233,274 @@ async fn joined_channels_are_remembered() {
     let snap = core.snapshot().await.unwrap();
     assert!(snap.networks[0].info.settings.channels.is_empty());
     core.disconnect(net, None).unwrap();
+}
+
+fn tls_addr() -> (String, u16) {
+    let addr = std::env::var("ERGO_TLS_ADDR").unwrap_or_else(|_| "127.0.0.1:6697".into());
+    let (host, port) = addr
+        .rsplit_once(':')
+        .expect("ERGO_TLS_ADDR must be host:port");
+    (host.to_owned(), port.parse().expect("bad port"))
+}
+
+/// Connects to Ergo's TLS port with normal verification, which rejects its
+/// self-signed certificate; returns the fingerprint the core reports.
+async fn untrusted_fingerprint(
+    core: &Core,
+    events: &mut Receiver<CoreEvent>,
+    net: NetworkId,
+) -> String {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let _ = net;
+    loop {
+        match tokio::time::timeout_at(deadline, events.recv())
+            .await
+            .expect("timed out")
+            .unwrap()
+        {
+            CoreEvent::UntrustedCertificate {
+                network,
+                fingerprint,
+                reason,
+            } if network == net => {
+                assert!(!reason.is_empty());
+                assert_eq!(fingerprint.len(), 64);
+                let snap = core.snapshot().await.unwrap();
+                let n = snap.networks.iter().find(|n| n.info.id == net).unwrap();
+                assert!(
+                    matches!(n.status, Status::Disconnected { .. }),
+                    "stops instead of retrying"
+                );
+                return fingerprint;
+            }
+            CoreEvent::Status {
+                network,
+                status: Status::Connected { .. },
+            } if network == net => {
+                panic!("connected without trusting the self-signed certificate")
+            }
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs a local Ergo server (scripts/ergo.sh)"]
+async fn self_signed_certificate_can_be_pinned() {
+    let core = Core::in_memory();
+    let mut events = core.subscribe();
+    let (host, port) = tls_addr();
+    let settings = NetworkSettings::new(host, port, true, format!("pin{}", unique()));
+    let net = core
+        .add_network(NetworkForm {
+            settings,
+            sasl_password: None,
+            server_password: None,
+        })
+        .await
+        .unwrap()
+        .id;
+
+    let fingerprint = untrusted_fingerprint(&core, &mut events, net).await;
+    core.trust_certificate(net, &fingerprint).await.unwrap();
+    wait_for(&mut events, "connected after pinning", connected(net)).await;
+    let snap = core.snapshot().await.unwrap();
+    assert_eq!(
+        snap.networks[0].info.settings.tls_pin.as_deref(),
+        Some(fingerprint.as_str())
+    );
+    core.disconnect(net, None).unwrap();
+
+    // A different pin is rejected again.
+    assert!(
+        core.trust_certificate(net, "not a fingerprint")
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs a local Ergo server (scripts/ergo.sh)"]
+async fn client_certificate_logs_in_with_sasl_external() {
+    let id = unique();
+    let nick = format!("cert{id}");
+    let password = format!("pw-{id}-battery-staple");
+
+    // A fresh self-signed client certificate in one PEM file.
+    let key = rcgen::KeyPair::generate().unwrap();
+    let cert = rcgen::CertificateParams::new(vec![nick.clone()])
+        .unwrap()
+        .self_signed(&key)
+        .unwrap();
+    let pem_path = std::env::temp_dir().join(format!("ircx-test-{id}.pem"));
+    std::fs::write(&pem_path, format!("{}{}", cert.pem(), key.serialize_pem())).unwrap();
+
+    let core = Core::in_memory();
+    let mut events = core.subscribe();
+    let (host, port) = tls_addr();
+
+    // Learn the server's certificate so later connections can pin it.
+    let mut settings = NetworkSettings::new(host.clone(), port, true, nick.clone());
+    settings.client_cert = Some(pem_path.display().to_string());
+    let probe = core
+        .add_network(NetworkForm {
+            settings: settings.clone(),
+            sasl_password: None,
+            server_password: None,
+        })
+        .await
+        .unwrap()
+        .id;
+    let fingerprint = untrusted_fingerprint(&core, &mut events, probe).await;
+    core.trust_certificate(probe, &fingerprint).await.unwrap();
+    wait_for(
+        &mut events,
+        "connected with a client certificate",
+        connected(probe),
+    )
+    .await;
+
+    // Register an account and attach the certificate to it.
+    core.input(
+        probe,
+        SERVER_BUFFER,
+        &format!("/msg NickServ REGISTER {password}"),
+    )
+    .unwrap();
+    wait_for(&mut events, "account created", |e| {
+        matches!(e, CoreEvent::Line(l) if l.network == probe && l.text.to_lowercase().contains("registered"))
+    })
+    .await;
+    core.input(probe, SERVER_BUFFER, "/msg NickServ CERT ADD")
+        .unwrap();
+    wait_for(&mut events, "certificate added", |e| {
+        matches!(e, CoreEvent::Line(l) if l.network == probe && l.text.to_lowercase().contains("certificate fingerprint"))
+    })
+    .await;
+    core.remove_network(probe).await.unwrap();
+
+    // A new connection with only the certificate logs in with EXTERNAL.
+    settings.nick = format!("{nick}x");
+    settings.tls_pin = Some(fingerprint);
+    settings.sasl_username = None;
+    let net = core
+        .add_network(NetworkForm {
+            settings,
+            sasl_password: None,
+            server_password: None,
+        })
+        .await
+        .unwrap()
+        .id;
+    wait_for(&mut events, "SASL EXTERNAL", |e| {
+        matches!(e, CoreEvent::Line(l) if l.network == net && l.text == format!("Logged in as {nick} (EXTERNAL)"))
+    })
+    .await;
+    core.disconnect(net, None).unwrap();
+    let _ = std::fs::remove_file(pem_path);
+}
+
+#[tokio::test]
+#[ignore = "needs a local Ergo server (scripts/ergo.sh)"]
+async fn monitor_and_highlight_words() {
+    let id = unique();
+    let chan = format!("#hl-{id}");
+    let friend = format!("fr{id}");
+    let core = Core::in_memory();
+    let mut events = core.subscribe();
+
+    // "me" watches the friend and highlights on "pineapple".
+    let (host, port) = addr();
+    let mut settings = NetworkSettings::new(host, port, false, format!("me{id}"));
+    settings.channels = vec![chan.clone()];
+    settings.monitor = vec![friend.clone()];
+    core.set_app_settings(chat_core::AppSettings {
+        highlight_words: vec!["pineapple".into()],
+        hushed_nicks: vec!["nobody-hushed".into()],
+        ..Default::default()
+    })
+    .unwrap();
+    let me = core
+        .add_network(NetworkForm {
+            settings,
+            sasl_password: None,
+            server_password: None,
+        })
+        .await
+        .unwrap()
+        .id;
+    wait_for(
+        &mut events,
+        "me joined",
+        |e| matches!(e, CoreEvent::Joined { network, .. } if *network == me),
+    )
+    .await;
+
+    let them = connect(&core, &friend, &[&chan], None).await;
+    wait_for(&mut events, "friend online", |e| {
+        matches!(e, CoreEvent::Presence { network, nick, online: true } if *network == me && nick.eq_ignore_ascii_case(&friend))
+    })
+    .await;
+    wait_for(
+        &mut events,
+        "friend joined",
+        |e| matches!(e, CoreEvent::Joined { network, .. } if *network == them),
+    )
+    .await;
+    assert_eq!(
+        core.snapshot().await.unwrap().networks[0].online,
+        std::slice::from_ref(&friend)
+    );
+
+    core.input(them, &chan, "pineapples are fine").unwrap();
+    core.input(them, &chan, "but I like Pineapple!").unwrap();
+    let first = wait_for(
+        &mut events,
+        "first message",
+        |e| matches!(e, CoreEvent::Line(l) if l.network == me && l.text == "pineapples are fine"),
+    )
+    .await;
+    let second = wait_for(
+        &mut events,
+        "second message",
+        |e| matches!(e, CoreEvent::Line(l) if l.network == me && l.text == "but I like Pineapple!"),
+    )
+    .await;
+    let hl = |e: &CoreEvent| matches!(e, CoreEvent::Line(l) if l.highlight);
+    assert!(!hl(&first), "\"pineapples\" isn't the word");
+    assert!(hl(&second));
+
+    // A hushed nick never highlights, though the line still arrives.
+    let mut app = core.app_settings();
+    app.hushed_nicks = vec![friend.clone()];
+    core.set_app_settings(app).unwrap();
+    core.input(them, &chan, &format!("pineapple for me{id}"))
+        .unwrap();
+    let hushed = wait_for(&mut events, "hushed message", |e| {
+        matches!(e, CoreEvent::Line(l) if l.network == me && l.text.starts_with("pineapple for"))
+    })
+    .await;
+    assert!(
+        !hl(&hushed),
+        "hushed nicks don't highlight, even when they name you"
+    );
+
+    // /monitor -nick stops watching; going offline is reported while watched.
+    core.disconnect(them, None).unwrap();
+    wait_for(
+        &mut events,
+        "friend offline",
+        |e| matches!(e, CoreEvent::Presence { network, online: false, .. } if *network == me),
+    )
+    .await;
+    core.input(me, SERVER_BUFFER, &format!("/monitor -{friend}"))
+        .unwrap();
+    assert!(
+        core.snapshot().await.unwrap().networks[0]
+            .info
+            .settings
+            .monitor
+            .is_empty()
+    );
+    core.disconnect(me, None).unwrap();
 }

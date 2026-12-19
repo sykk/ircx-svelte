@@ -15,6 +15,8 @@ pub enum Event {
     CapsDisabled(Vec<String>),
     SaslSucceeded {
         account: Option<String>,
+        /// The mechanism that worked, e.g. `SCRAM-SHA-256`.
+        mechanism: String,
     },
     SaslFailed {
         reason: String,

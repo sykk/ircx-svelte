@@ -41,6 +41,13 @@ pub enum Action {
     Close,
     /// `/connect`: connect (or reconnect) this network.
     Connect,
+    /// `/monitor +nick,nick` / `-nick` (or `add`/`del`): change the watch list.
+    Monitor {
+        add: bool,
+        nicks: Vec<String>,
+    },
+    /// `/monitor` alone: show the watch list.
+    MonitorList,
     /// `/raw` or `/quote`: send the line as-is.
     Raw(String),
     /// Anything else. The core sends it as a raw command, so `/whois x` works.
@@ -111,6 +118,25 @@ pub fn parse(line: &str) -> Result<Action, InputError> {
             }
         }
         "close" => Action::Close,
+        "monitor" | "watch" => {
+            let (first, rest) = split_word(args);
+            let (add, list) = match first {
+                "" | "l" | "list" | "s" | "status" => return Ok(Action::MonitorList),
+                "add" | "+" => (true, rest.to_owned()),
+                "del" | "remove" | "rm" | "-" => (false, rest.to_owned()),
+                _ if first.starts_with('-') => (false, args[1..].to_owned()),
+                _ => (true, args.trim_start_matches('+').to_owned()),
+            };
+            let nicks: Vec<String> = list
+                .split([',', ' '])
+                .filter(|n| !n.is_empty())
+                .map(str::to_owned)
+                .collect();
+            if nicks.is_empty() {
+                return Err(InputError::MissingArgument("monitor"));
+            }
+            Action::Monitor { add, nicks }
+        }
         "connect" | "reconnect" => Action::Connect,
         "notice" => {
             let (target, text) = split_word(args);
@@ -207,6 +233,32 @@ mod tests {
 #[cfg(test)]
 mod more_tests {
     use super::*;
+
+    #[test]
+    fn monitor() {
+        let add = |n: &[&str]| Action::Monitor {
+            add: true,
+            nicks: n.iter().map(|s| s.to_string()).collect(),
+        };
+        let del = |n: &[&str]| Action::Monitor {
+            add: false,
+            nicks: n.iter().map(|s| s.to_string()).collect(),
+        };
+        assert_eq!(parse("/monitor").unwrap(), Action::MonitorList);
+        assert_eq!(parse("/monitor list").unwrap(), Action::MonitorList);
+        assert_eq!(
+            parse("/monitor +alice,bob").unwrap(),
+            add(&["alice", "bob"])
+        );
+        assert_eq!(parse("/monitor alice bob").unwrap(), add(&["alice", "bob"]));
+        assert_eq!(parse("/monitor add alice").unwrap(), add(&["alice"]));
+        assert_eq!(parse("/monitor -alice").unwrap(), del(&["alice"]));
+        assert_eq!(
+            parse("/watch del alice,bob").unwrap(),
+            del(&["alice", "bob"])
+        );
+        assert!(parse("/monitor +").is_err());
+    }
 
     #[test]
     fn query_close_connect() {

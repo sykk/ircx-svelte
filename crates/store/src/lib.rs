@@ -77,7 +77,7 @@ pub struct Store {
     writer: mpsc::Sender<Write>,
 }
 
-const SCHEMA_VERSION: i32 = 1;
+const SCHEMA_VERSION: i32 = 2;
 /// How long the writer waits to gather more messages into one transaction.
 const BATCH_WINDOW: Duration = Duration::from_millis(200);
 const BATCH_MAX: usize = 500;
@@ -123,6 +123,31 @@ impl Store {
     fn read<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<T> {
         let conn = self.reader.lock().unwrap_or_else(|e| e.into_inner());
         Ok(f(&conn)?)
+    }
+
+    // ---- app settings ----
+
+    /// An app-wide setting (opaque text, usually JSON).
+    pub fn setting(&self, key: &str) -> Result<Option<String>> {
+        self.read(|c| {
+            c.query_row(
+                "SELECT value FROM app_settings WHERE key = ?1",
+                [key],
+                |r| r.get(0),
+            )
+            .optional()
+        })
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        self.read(|c| {
+            c.execute(
+                "INSERT INTO app_settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                [key, value],
+            )
+        })?;
+        Ok(())
     }
 
     // ---- networks ----
@@ -370,7 +395,15 @@ fn migrate(conn: &Connection) -> Result<()> {
             COMMIT;",
         )?;
     }
-    debug_assert_eq!(SCHEMA_VERSION, 1, "add a migration step above");
+    if version < 2 {
+        conn.execute_batch(
+            "BEGIN;
+            CREATE TABLE app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            PRAGMA user_version = 2;
+            COMMIT;",
+        )?;
+    }
+    debug_assert_eq!(SCHEMA_VERSION, 2, "add a migration step above");
     Ok(())
 }
 
@@ -451,6 +484,15 @@ fn write_batch(conn: &mut Connection, batch: &[NewMessage]) -> rusqlite::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_settings_round_trip() {
+        let store = Store::in_memory().unwrap();
+        assert_eq!(store.setting("app").unwrap(), None);
+        store.set_setting("app", "{\"a\":1}").unwrap();
+        store.set_setting("app", "{\"a\":2}").unwrap();
+        assert_eq!(store.setting("app").unwrap().as_deref(), Some("{\"a\":2}"));
+    }
 
     fn msg(network: i64, buffer: &str, time: i64, nick: &str, text: &str) -> NewMessage {
         NewMessage {

@@ -15,11 +15,31 @@ export const app = $state({
   current: null,
   ready: false,
   error: null,
+  /** The open settings section ('notifications', 'networks'), or null. */
+  settings: null,
+  /** On the Networks page: null for the list, or { network: id | null } for its form. */
+  setup: null,
 });
+
+/** Opens settings, optionally at a network's form (`network: null` adds one). */
+export function openSettings(section = 'notifications', setup = null) {
+  app.settings = section;
+  app.setup = setup;
+}
+
+export function closeSettings() {
+  app.settings = null;
+  app.setup = null;
+}
 
 let nextUid = 1;
 
 export const isChannel = (name) => /^[#&!+]/.test(name);
+
+/** `AB:CD:…`, the way browsers show certificate fingerprints. */
+export function prettyFingerprint(hex) {
+  return (hex.match(/../g) ?? []).join(':').toUpperCase();
+}
 
 export function displayName(n) {
   return n.info.settings.name || n.serverName || n.info.settings.host;
@@ -35,6 +55,10 @@ function ensureNetwork(info) {
       nick: null,
       serverName: null,
       buffers: {},
+      /** Watched (MONITOR) nicks that are online. */
+      online: [],
+      /** { fingerprint, reason } when the server's certificate was rejected. */
+      untrusted: null,
     };
     ensureBuffer(info.id, SERVER_BUFFER);
   } else {
@@ -74,6 +98,13 @@ export function sortedBuffers(n) {
     ...all.filter((b) => isChannel(b.name)).sort(by),
     ...all.filter((b) => b.name !== SERVER_BUFFER && !isChannel(b.name)).sort(by),
   ];
+}
+
+/** For a watched nick: true (online), false (offline), or null if not watched. */
+export function presence(n, nick) {
+  const key = fold(nick);
+  if (!n.info.settings.monitor?.some((m) => fold(m) === key)) return null;
+  return n.online.some((o) => fold(o) === key);
 }
 
 export function networkList() {
@@ -173,12 +204,27 @@ export function applyEvent(ev) {
       if (!n) return;
       n.status = ev.status;
       if (ev.status.nick) n.nick = ev.status.nick;
+      if (ev.status.state === 'connecting') n.untrusted = null;
       if (ev.status.state !== 'connected') {
+        n.online = [];
         for (const b of Object.values(n.buffers)) {
           b.joined = false;
           b.users = [];
         }
       }
+      break;
+    }
+    case 'presence': {
+      const n = app.networks[ev.network];
+      if (!n) return;
+      const key = fold(ev.nick);
+      n.online = n.online.filter((o) => fold(o) !== key);
+      if (ev.online) n.online.push(ev.nick);
+      break;
+    }
+    case 'untrustedCertificate': {
+      const n = app.networks[ev.network];
+      if (n) n.untrusted = { fingerprint: ev.fingerprint, reason: ev.reason };
       break;
     }
     case 'networkName': {
@@ -261,6 +307,7 @@ export async function init() {
       n.status = net.status;
       n.nick = net.nick;
       n.serverName = net.serverName;
+      n.online = net.online ?? [];
       for (const ch of net.joined) ensureBuffer(n.id, ch).joined = true;
     }
     for (const b of snap.buffers) ensureBuffer(b.network, b.name);

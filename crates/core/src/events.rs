@@ -49,6 +49,19 @@ pub enum CoreEvent {
         network: NetworkId,
         channel: String,
     },
+    /// A watched (MONITOR) nick came online or went offline.
+    Presence {
+        network: NetworkId,
+        nick: String,
+        online: bool,
+    },
+    /// The server's TLS certificate failed verification. Connecting stopped;
+    /// the user can trust this exact certificate with `trust_certificate`.
+    UntrustedCertificate {
+        network: NetworkId,
+        fingerprint: String,
+        reason: String,
+    },
     /// Show this buffer (e.g. after `/query nick`).
     BufferOpened {
         network: NetworkId,
