@@ -38,6 +38,16 @@
   let error = $state('');
   let busy = $state(false);
 
+  // The usual IRC ports: turning TLS on or off moves between them, and
+  // leaves any other port alone.
+  const PLAIN_PORT = 6667;
+  const TLS_PORT = 6697;
+  function tlsChanged(on) {
+    const port = Number(form.port);
+    if (on && port === PLAIN_PORT) form.port = TLS_PORT;
+    else if (!on && port === TLS_PORT) form.port = PLAIN_PORT;
+  }
+
   function password(value, clear) {
     if (clear) return '';
     return value ? value : null; // null = keep what's saved
@@ -121,7 +131,10 @@
       <label class="field grow"><span>Address</span><input bind:value={form.host} required placeholder="irc.example.net" /></label>
       <label class="field port"><span>Port</span><input type="number" bind:value={form.port} min="1" max="65535" required /></label>
     </div>
-    <CheckField label="Use TLS" hint="Encrypts the connection. Almost every network supports it on port 6697." bind:checked={form.tls} />
+    <CheckField label="Use TLS" hint="Encrypts the connection. Almost every network supports it on port 6697." bind:checked={form.tls} onchange={tlsChanged} />
+    {#if form.tls && Number(form.port) === PLAIN_PORT}
+      <p class="note warn">Port {PLAIN_PORT} is almost always plain text, so TLS won't connect there. Networks usually take TLS on {TLS_PORT}.</p>
+    {/if}
     <CheckField label="Connect when ircx starts" bind:checked={form.autoconnect} />
   </section>
 
