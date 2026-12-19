@@ -515,3 +515,92 @@ async fn monitor_and_highlight_words() {
     );
     core.disconnect(me, None).unwrap();
 }
+
+#[tokio::test]
+#[ignore = "needs a local Ergo server (scripts/ergo.sh)"]
+async fn missed_messages_arrive_as_history() {
+    let id = unique();
+    let chan = format!("#hist-{id}");
+    let core = Core::in_memory();
+    let mut events = core.subscribe();
+    let is_line = |net: NetworkId, text: String| move |e: &CoreEvent| matches!(e, CoreEvent::Line(l) if l.network == net && l.text == text);
+
+    let me = connect(&core, &format!("hme{id}"), &[&chan], None).await;
+    wait_for(
+        &mut events,
+        "me joined",
+        |e| matches!(e, CoreEvent::Joined { network, .. } if *network == me),
+    )
+    .await;
+    let them = connect(&core, &format!("hthem{id}"), &[&chan], None).await;
+    wait_for(
+        &mut events,
+        "them joined",
+        |e| matches!(e, CoreEvent::Joined { network, .. } if *network == them),
+    )
+    .await;
+
+    // Seen live before going away.
+    core.input(them, &chan, "before you left").unwrap();
+    let live = wait_for(
+        &mut events,
+        "live line",
+        is_line(me, "before you left".into()),
+    )
+    .await;
+    assert!(matches!(live, CoreEvent::Line(l) if !l.history));
+
+    core.disconnect(me, None).unwrap();
+    wait_for(&mut events, "me disconnected", |e| {
+        matches!(e, CoreEvent::Status { network, status: Status::Disconnected { .. } } if *network == me)
+    })
+    .await;
+    for i in 1..=3 {
+        core.input(them, &chan, &format!("while you were away {i}, hme{id}"))
+            .unwrap();
+        wait_for(
+            &mut events,
+            "own echo",
+            is_line(them, format!("while you were away {i}, hme{id}")),
+        )
+        .await;
+    }
+
+    // Reconnecting fetches exactly what was missed, in order, marked as history.
+    core.connect(me).unwrap();
+    let mut got = Vec::new();
+    while got.len() < 3 {
+        if let CoreEvent::Line(l) = wait_for(&mut events, "history", |e| {
+            matches!(e, CoreEvent::Line(l) if l.network == me && l.buffer == chan && l.kind == LineKind::Message)
+        })
+        .await
+        {
+            assert_ne!(l.text, "before you left", "a line already seen isn't fetched again");
+            assert!(l.history, "missed lines are marked as history: {}", l.text);
+            assert!(l.highlight, "a missed mention still counts");
+            got.push(l.text);
+        }
+    }
+    assert_eq!(
+        got,
+        (1..=3)
+            .map(|i| format!("while you were away {i}, hme{id}"))
+            .collect::<Vec<_>>()
+    );
+
+    // Someone joining a channel for the first time sees what was said before.
+    let late = connect(&core, &format!("hlate{id}"), &[&chan], None).await;
+    let first = wait_for(
+        &mut events,
+        "latest history for a new member",
+        |e| matches!(e, CoreEvent::Line(l) if l.network == late && l.history),
+    )
+    .await;
+    assert!(
+        matches!(&first, CoreEvent::Line(l) if l.buffer == chan && l.nick.as_deref() != Some("HistServ")),
+        "joins come as events (dropped), not HistServ messages: {first:?}"
+    );
+    for n in [me, them, late] {
+        core.disconnect(n, None).unwrap();
+    }
+}

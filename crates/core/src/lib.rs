@@ -28,7 +28,7 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 use crate::input::Action;
-use crate::network::{NetworkState, contains_word, monitor_commands, server_line};
+use crate::network::{NetworkState, Resume, contains_word, monitor_commands, server_line};
 use crate::secrets::{KeyringSecrets, MemorySecrets, Secrets, sasl_key, server_key};
 
 #[derive(Debug, thiserror::Error)]
@@ -413,6 +413,40 @@ impl Core {
         self.connect(id)
     }
 
+    /// Where each stored buffer's chat history resumes, and the open private
+    /// buffers to fetch history for, for a new connection to `id`.
+    async fn history_resume_points(&self, id: NetworkId) -> (HashMap<String, Resume>, Vec<String>) {
+        let store = self.inner.store.clone();
+        let found = tokio::task::spawn_blocking(move || {
+            let latest = store.latest_per_buffer(id.0)?;
+            let open = store.open_buffers()?;
+            Ok::<_, StoreError>((latest, open))
+        })
+        .await;
+        match found {
+            Ok(Ok((latest, open))) => {
+                let resume = latest
+                    .into_iter()
+                    .map(|(key, (time, msgid))| (key, Resume { time, msgid }))
+                    .collect();
+                let queries = open
+                    .into_iter()
+                    .filter(|b| b.network == id.0 && !b.name.starts_with(['#', '&', '!', '+']))
+                    .map(|b| b.name)
+                    .collect();
+                (resume, queries)
+            }
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "couldn't read where history resumes");
+                (HashMap::new(), Vec::new())
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "couldn't read where history resumes");
+                (HashMap::new(), Vec::new())
+            }
+        }
+    }
+
     fn emit_network_updated(&self, id: NetworkId) {
         let core = self.clone();
         tokio::spawn(async move {
@@ -514,6 +548,7 @@ impl Core {
                 ),
             );
 
+            let (resume, queries) = self.history_resume_points(id).await;
             let mut sts_port = None;
             let connected = tokio::select! {
                 _ = cancel.cancelled() => break,
@@ -523,7 +558,8 @@ impl Core {
                 Ok((client, mut events)) => {
                     let _ = self.with_net(id, |n| n.client = Some(client.clone()));
                     let mut state = NetworkState::new(id, settings.nick.clone())
-                        .with_monitor(settings.monitor.clone());
+                        .with_monitor(settings.monitor.clone())
+                        .with_history(resume, queries);
                     while let Some(event) = events.recv().await {
                         match &event {
                             Event::Registered { .. } => attempt = 0,
