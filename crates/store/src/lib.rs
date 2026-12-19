@@ -65,6 +65,12 @@ pub struct BufferInfo {
     pub network: i64,
     pub key: String,
     pub name: String,
+    /// Everything up to this time (ms) has been read.
+    pub read_time: Option<i64>,
+    /// Chat messages from others after `read_time`.
+    pub unread: u32,
+    /// How many of those mention you.
+    pub highlights: u32,
 }
 
 enum Write {
@@ -78,7 +84,7 @@ pub struct Store {
     writer: mpsc::Sender<Write>,
 }
 
-const SCHEMA_VERSION: i32 = 3;
+const SCHEMA_VERSION: i32 = 4;
 /// How long the writer waits to gather more messages into one transaction.
 const BATCH_WINDOW: Duration = Duration::from_millis(200);
 const BATCH_MAX: usize = 500;
@@ -194,15 +200,27 @@ impl Store {
 
     /// Buffers that have history and weren't closed, per network.
     pub fn open_buffers(&self) -> Result<Vec<BufferInfo>> {
+        self.flush()?;
         self.read(|c| {
             let mut stmt = c.prepare(
-                "SELECT network, key, name FROM buffers WHERE closed = 0 ORDER BY network, key",
+                "SELECT b.network, b.key, b.name, b.read_time,
+                    COUNT(m.id), COALESCE(SUM(m.highlight), 0)
+                 FROM buffers b
+                 LEFT JOIN messages m ON m.network = b.network AND m.buffer = b.key
+                    AND m.time > COALESCE(b.read_time, 0)
+                    AND m.own = 0 AND m.kind IN ('message', 'action', 'notice')
+                 WHERE b.closed = 0
+                 GROUP BY b.network, b.key
+                 ORDER BY b.network, b.key",
             )?;
             stmt.query_map([], |r| {
                 Ok(BufferInfo {
                     network: r.get(0)?,
                     key: r.get(1)?,
                     name: r.get(2)?,
+                    read_time: r.get(3)?,
+                    unread: r.get(4)?,
+                    highlights: r.get(5)?,
                 })
             })?
             .collect()
@@ -219,6 +237,32 @@ impl Store {
             )
         })?;
         Ok(())
+    }
+
+    pub fn read_time(&self, network: i64, key: &str) -> Result<Option<i64>> {
+        self.read(|c| {
+            c.query_row(
+                "SELECT read_time FROM buffers WHERE network = ?1 AND key = ?2",
+                params![network, key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map(Option::flatten)
+        })
+    }
+
+    /// Moves a buffer's read marker forward to `time` (never back).
+    /// Returns whether it moved.
+    pub fn set_read_time(&self, network: i64, key: &str, name: &str, time: i64) -> Result<bool> {
+        let changed = self.read(|c| {
+            c.execute(
+                "INSERT INTO buffers (network, key, name, closed, read_time) VALUES (?1, ?2, ?3, 0, ?4)
+                 ON CONFLICT (network, key) DO UPDATE SET read_time = excluded.read_time
+                 WHERE buffers.read_time IS NULL OR buffers.read_time < excluded.read_time",
+                params![network, key, name, time],
+            )
+        })?;
+        Ok(changed > 0)
     }
 
     // ---- messages ----
@@ -439,7 +483,15 @@ fn migrate(conn: &Connection) -> Result<()> {
             COMMIT;",
         )?;
     }
-    debug_assert_eq!(SCHEMA_VERSION, 3, "add a migration step above");
+    if version < 4 {
+        conn.execute_batch(
+            "BEGIN;
+            ALTER TABLE buffers ADD COLUMN read_time INTEGER;
+            PRAGMA user_version = 4;
+            COMMIT;",
+        )?;
+    }
+    debug_assert_eq!(SCHEMA_VERSION, 4, "add a migration step above");
     Ok(())
 }
 
@@ -552,6 +604,49 @@ mod tests {
         let latest = store.latest_per_buffer(1).unwrap();
         assert_eq!(latest["#a"], (20, Some("x2".to_owned())));
         assert_eq!(latest["#b"], (6, None));
+    }
+
+    #[test]
+    fn read_markers_count_unread_and_only_move_forward() {
+        let store = Store::in_memory().unwrap();
+        store.add_network("{}").unwrap();
+        let mut hl = with_id("#a", 30, Some("h"));
+        hl.highlight = true;
+        let mut own = with_id("#a", 40, Some("o"));
+        own.own = true;
+        for m in [
+            with_id("#a", 10, Some("1")),
+            with_id("#a", 20, Some("2")),
+            hl,
+            own,
+        ] {
+            store.insert(m).unwrap();
+        }
+        let a = |s: &Store| {
+            s.open_buffers()
+                .unwrap()
+                .into_iter()
+                .find(|b| b.key == "#a")
+                .unwrap()
+        };
+        assert_eq!(
+            (a(&store).read_time, a(&store).unread, a(&store).highlights),
+            (None, 3, 1)
+        );
+
+        assert!(store.set_read_time(1, "#a", "#a", 20).unwrap());
+        assert_eq!(
+            (a(&store).read_time, a(&store).unread, a(&store).highlights),
+            (Some(20), 1, 1)
+        );
+        assert!(
+            !store.set_read_time(1, "#a", "#a", 15).unwrap(),
+            "never moves back"
+        );
+        assert!(store.set_read_time(1, "#a", "#a", 40).unwrap());
+        assert_eq!((a(&store).unread, a(&store).highlights), (0, 0));
+        // A marker can arrive for a buffer with no messages yet.
+        assert!(store.set_read_time(1, "bob", "Bob", 5).unwrap());
     }
 
     #[test]

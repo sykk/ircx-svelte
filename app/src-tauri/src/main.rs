@@ -99,6 +99,16 @@ async fn search(
 }
 
 #[tauri::command]
+async fn mark_read(
+    core: State<'_, Core>,
+    network: NetworkId,
+    buffer: String,
+    time: i64,
+) -> CmdResult<()> {
+    core.mark_read(network, &buffer, time).map_err(err)
+}
+
+#[tauri::command]
 async fn trust_certificate(
     core: State<'_, Core>,
     network: NetworkId,
@@ -357,6 +367,7 @@ fn main() {
             backlog,
             search,
             trust_certificate,
+            mark_read,
             set_watched,
             app_settings,
             set_app_settings,

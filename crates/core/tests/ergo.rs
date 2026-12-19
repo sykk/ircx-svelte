@@ -193,7 +193,7 @@ async fn register_then_log_in_with_sasl() {
     )
     .unwrap();
     wait_for(&mut events, "account created", |e| {
-        matches!(e, CoreEvent::Line(l) if l.network == first && l.text.to_lowercase().contains("registered"))
+        matches!(e, CoreEvent::Line(l) if l.network == first && l.text.contains("Account created"))
     })
     .await;
     core.disconnect(first, None).unwrap();
@@ -379,7 +379,7 @@ async fn client_certificate_logs_in_with_sasl_external() {
     )
     .unwrap();
     wait_for(&mut events, "account created", |e| {
-        matches!(e, CoreEvent::Line(l) if l.network == probe && l.text.to_lowercase().contains("registered"))
+        matches!(e, CoreEvent::Line(l) if l.network == probe && l.text.contains("Account created"))
     })
     .await;
     core.input(probe, SERVER_BUFFER, "/msg NickServ CERT ADD")
@@ -448,16 +448,20 @@ async fn monitor_and_highlight_words() {
     .await;
 
     let them = connect(&core, &friend, &[&chan], None).await;
-    wait_for(&mut events, "friend online", |e| {
-        matches!(e, CoreEvent::Presence { network, nick, online: true } if *network == me && nick.eq_ignore_ascii_case(&friend))
-    })
-    .await;
-    wait_for(
-        &mut events,
-        "friend joined",
-        |e| matches!(e, CoreEvent::Joined { network, .. } if *network == them),
-    )
-    .await;
+    // Two connections' events: the friend's join and our presence notice
+    // can arrive in either order.
+    let (mut online, mut joined) = (false, false);
+    while !(online && joined) {
+        match wait_for(&mut events, "friend online and joined", |e| {
+            matches!(e, CoreEvent::Presence { network, nick, online: true } if *network == me && nick.eq_ignore_ascii_case(&friend))
+                || matches!(e, CoreEvent::Joined { network, .. } if *network == them)
+        })
+        .await
+        {
+            CoreEvent::Presence { .. } => online = true,
+            _ => joined = true,
+        }
+    }
     assert_eq!(
         core.snapshot().await.unwrap().networks[0].online,
         std::slice::from_ref(&friend)
@@ -601,6 +605,102 @@ async fn missed_messages_arrive_as_history() {
         "joins come as events (dropped), not HistServ messages: {first:?}"
     );
     for n in [me, them, late] {
+        core.disconnect(n, None).unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs a local Ergo server (scripts/ergo.sh)"]
+async fn read_markers_sync_between_clients_of_one_account() {
+    let id = unique();
+    let nick = format!("rm{id}");
+    let password = format!("pw-{id}-read-markers");
+    let chan = format!("#rm-{id}");
+    let core = Core::in_memory();
+    let mut events = core.subscribe();
+
+    // Two clients logged in to one account (Ergo attaches both to one nick).
+    let a = connect(&core, &nick, &[&chan], None).await;
+    wait_for(
+        &mut events,
+        "a joined",
+        |e| matches!(e, CoreEvent::Joined { network, .. } if *network == a),
+    )
+    .await;
+    core.input(
+        a,
+        SERVER_BUFFER,
+        &format!("/msg NickServ REGISTER {password}"),
+    )
+    .unwrap();
+    wait_for(
+        &mut events,
+        "account created",
+        |e| matches!(e, CoreEvent::Line(l) if l.network == a && l.text.contains("Account created")),
+    )
+    .await;
+    let b = connect(&core, &format!("{nick}b"), &[], Some((&nick, &password))).await;
+    wait_for(&mut events, "b in the channel", |e| matches!(e, CoreEvent::Joined { network, channel } if *network == b && *channel == chan)).await;
+
+    // Someone talks; both clients see it.
+    let other = connect(&core, &format!("rmo{id}"), &[&chan], None).await;
+    wait_for(
+        &mut events,
+        "other joined",
+        |e| matches!(e, CoreEvent::Joined { network, .. } if *network == other),
+    )
+    .await;
+    core.input(other, &chan, "read me").unwrap();
+    let line_time = match wait_for(
+        &mut events,
+        "a sees it",
+        |e| matches!(e, CoreEvent::Line(l) if l.network == a && l.text == "read me"),
+    )
+    .await
+    {
+        CoreEvent::Line(l) => l.time,
+        _ => unreachable!(),
+    };
+
+    // Reading on one client marks it read on the other.
+    core.mark_read(a, &chan, line_time).unwrap();
+    let synced = wait_for(&mut events, "marker on b", |e| {
+        matches!(e, CoreEvent::ReadMarker { network, buffer, .. } if *network == b && buffer.eq_ignore_ascii_case(&chan))
+    })
+    .await;
+    assert!(matches!(synced, CoreEvent::ReadMarker { time, .. } if time == line_time));
+    let snap = core.snapshot().await.unwrap();
+    let on_b = snap
+        .buffers
+        .iter()
+        .find(|x| x.network == b.0 && x.key == chan.to_lowercase())
+        .unwrap();
+    assert_eq!(on_b.read_time, Some(line_time));
+
+    // A client that was away picks up the newer marker when it comes back.
+    core.disconnect(b, None).unwrap();
+    wait_for(&mut events, "b disconnected", |e| {
+        matches!(e, CoreEvent::Status { network, status: Status::Disconnected { .. } } if *network == b)
+    })
+    .await;
+    core.input(other, &chan, "read me too").unwrap();
+    let later = match wait_for(
+        &mut events,
+        "a sees the next one",
+        |e| matches!(e, CoreEvent::Line(l) if l.network == a && l.text == "read me too"),
+    )
+    .await
+    {
+        CoreEvent::Line(l) => l.time,
+        _ => unreachable!(),
+    };
+    core.mark_read(a, &chan, later).unwrap();
+    core.connect(b).unwrap();
+    wait_for(&mut events, "b catches up", |e| {
+        matches!(e, CoreEvent::ReadMarker { network, time, .. } if *network == b && *time == later)
+    })
+    .await;
+    for n in [a, b, other] {
         core.disconnect(n, None).unwrap();
     }
 }

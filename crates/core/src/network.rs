@@ -647,6 +647,19 @@ impl NetworkState {
                     self.batches.remove(r);
                 }
             }
+            // MARKREAD <target> <timestamp=… | *>: how far we've read, synced
+            // across our clients. "*" means the server has no marker.
+            "MARKREAD" => {
+                let (Some(target), Some(ts)) = (p(0), p(1)) else {
+                    return;
+                };
+                let time = ts.strip_prefix("timestamp=").and_then(parse_iso_time);
+                out.push(CoreEvent::ReadMarker {
+                    network: self.id,
+                    buffer: target.to_owned(),
+                    time: time.unwrap_or(0),
+                });
+            }
             "CAP" | "PING" | "PONG" | "ACK" => {}
             // Standard replies: FAIL/WARN/NOTE <command> <code> [context...] :<description>
             "FAIL" | "WARN" | "NOTE" => {
@@ -993,10 +1006,16 @@ pub(crate) fn contains_word(text: &str, word: &str) -> bool {
 }
 
 /// `2026-12-18T20:00:00.000Z`, the timestamp format CHATHISTORY uses.
-fn iso_time(ms: i64) -> String {
+pub(crate) fn iso_time(ms: i64) -> String {
     jiff::Timestamp::from_millisecond(ms)
         .map(|t| t.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
         .unwrap_or_else(|_| "*".into())
+}
+
+fn parse_iso_time(s: &str) -> Option<i64> {
+    s.parse::<jiff::Timestamp>()
+        .ok()
+        .map(|t| t.as_millisecond())
 }
 
 pub(crate) fn server_line(network: NetworkId, kind: LineKind, text: String) -> CoreEvent {
@@ -1141,6 +1160,33 @@ mod tests {
         let mut s = NetworkState::new(NetworkId(1), "me".into());
         feed(&mut s, ":me!m@h JOIN #rust");
         assert!(sent(&mut s).iter().all(|l| !l.starts_with("CHATHISTORY")));
+    }
+
+    #[test]
+    fn read_markers_from_the_server() {
+        let mut s = NetworkState::new(NetworkId(1), "me".into());
+        let ev = feed(
+            &mut s,
+            ":srv MARKREAD #rust timestamp=2026-12-18T20:00:01.000Z",
+        );
+        assert_eq!(
+            ev,
+            [CoreEvent::ReadMarker {
+                network: NetworkId(1),
+                buffer: "#rust".into(),
+                time: 1_797_624_001_000
+            }]
+        );
+        let ev = feed(&mut s, ":srv MARKREAD bob *");
+        assert_eq!(
+            ev,
+            [CoreEvent::ReadMarker {
+                network: NetworkId(1),
+                buffer: "bob".into(),
+                time: 0
+            }]
+        );
+        assert_eq!(iso_time(1_797_624_001_000), "2026-12-18T20:00:01.000Z");
     }
 
     #[test]

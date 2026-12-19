@@ -81,6 +81,10 @@ export function ensureBuffer(networkId, name) {
       joined: false,
       unread: 0,
       highlight: false,
+      /** Read up to this time (ms), here or on another client. */
+      readTime: null,
+      /** The read marker when the buffer was opened: where "New messages" goes. */
+      markerAt: null,
       historyLoaded: name === SERVER_BUFFER, // the server buffer isn't stored
       noMoreHistory: name === SERVER_BUFFER,
       loadingHistory: false,
@@ -124,9 +128,38 @@ export function select(networkId, name) {
   const b = ensureBuffer(networkId, name);
   if (!b) return;
   app.current = { network: networkId, buffer: b.key };
+  b.markerAt = b.readTime;
   b.unread = 0;
   b.highlight = false;
-  if (!b.historyLoaded) loadHistory(networkId, b);
+  if (!b.historyLoaded) loadHistory(networkId, b).then(() => markRead(networkId, b));
+  else markRead(networkId, b);
+}
+
+const isChat = (l) => l.kind === 'message' || l.kind === 'action' || l.kind === 'notice';
+
+/** Pending read markers to send, per buffer, so reading a busy channel
+ *  doesn't send one per line. */
+const markTimers = new Map();
+
+/** Marks what's shown in a buffer as read (when the user is looking at it). */
+export function markRead(networkId, b) {
+  if (!windowFocused() || !isCurrent(networkId, b.name)) return;
+  b.unread = 0;
+  b.highlight = false;
+  const last = b.lines.at(-1)?.time;
+  if (b.name === SERVER_BUFFER || !last || last <= (b.readTime ?? 0)) return;
+  b.readTime = last;
+  const id = `${networkId}/${b.key}`;
+  clearTimeout(markTimers.get(id));
+  markTimers.set(
+    id,
+    setTimeout(() => {
+      markTimers.delete(id);
+      invoke('mark_read', { network: networkId, buffer: b.name, time: b.readTime }).catch((e) =>
+        console.warn('mark_read failed', e),
+      );
+    }, 500),
+  );
 }
 
 /** Moves to the next/previous buffer across all networks. */
@@ -230,6 +263,22 @@ export function applyEvent(ev) {
       if (n) n.untrusted = { fingerprint: ev.fingerprint, reason: ev.reason };
       break;
     }
+    case 'readMarker': {
+      // Read here or on another of your clients.
+      const b = ensureBuffer(ev.network, ev.buffer);
+      if (!b || ev.time <= (b.readTime ?? 0)) return;
+      b.readTime = ev.time;
+      const newest = b.lines.at(-1)?.time ?? 0;
+      if (ev.time >= newest) {
+        b.unread = 0;
+        b.highlight = false;
+      } else if (b.lines.length && b.lines[0].time <= ev.time) {
+        const left = b.lines.filter((l) => l.time > ev.time && isChat(l) && !l.own);
+        b.unread = left.length;
+        b.highlight = left.some((l) => l.highlight);
+      }
+      break;
+    }
     case 'networkName': {
       const n = app.networks[ev.network];
       if (n) n.serverName = ev.name;
@@ -281,9 +330,9 @@ export function applyEvent(ev) {
       const b = ensureBuffer(ev.network, ev.buffer);
       if (!b) return;
       pushLine(b, ev);
-      const chatty = ev.kind === 'message' || ev.kind === 'action' || ev.kind === 'notice';
       const seen = isCurrent(ev.network, ev.buffer) && windowFocused();
-      if (chatty && !ev.own && !seen) {
+      if (seen) markRead(ev.network, b);
+      else if (isChat(ev) && !ev.own && ev.time > (b.readTime ?? 0)) {
         b.unread += 1;
         if (ev.highlight) b.highlight = true;
       }
@@ -314,7 +363,13 @@ export async function init() {
       n.online = net.online ?? [];
       for (const ch of net.joined) ensureBuffer(n.id, ch).joined = true;
     }
-    for (const b of snap.buffers) ensureBuffer(b.network, b.name);
+    for (const info of snap.buffers) {
+      const b = ensureBuffer(info.network, info.name);
+      if (!b) continue;
+      b.readTime = info.readTime ?? null;
+      b.unread = info.unread ?? 0;
+      b.highlight = (info.highlights ?? 0) > 0;
+    }
     const first = networkList()[0];
     if (first && !app.current) select(first.id, SERVER_BUFFER);
   } catch (e) {
@@ -329,9 +384,6 @@ export async function init() {
 if (typeof window !== 'undefined') {
   window.addEventListener('focus', () => {
     const b = currentBuffer();
-    if (b) {
-      b.unread = 0;
-      b.highlight = false;
-    }
+    if (b) markRead(app.current.network, b);
   });
 }

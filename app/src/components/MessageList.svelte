@@ -9,12 +9,28 @@
   let scroller = $state();
   let stickToBottom = true;
 
-  // New buffer: jump to the bottom.
+  // The first unread message from someone else, where "New messages" goes.
+  const firstUnread = $derived(
+    buffer.markerAt == null
+      ? -1
+      : buffer.lines.findIndex(
+          (l) => l.time > buffer.markerAt && !l.own && (l.kind === 'message' || l.kind === 'action' || l.kind === 'notice'),
+        ),
+  );
+
+  // New buffer: jump to the bottom, or to "New messages" if it's further up.
   $effect(() => {
     buffer.key;
     networkId;
     stickToBottom = true;
-    tick().then(scrollToBottom);
+    tick().then(() => {
+      scrollToBottom();
+      const divider = scroller?.querySelector('.unread');
+      if (divider && divider.offsetTop < scroller.scrollTop) {
+        divider.scrollIntoView({ block: 'start' });
+        stickToBottom = false;
+      }
+    });
   });
 
   // New lines: stay at the bottom unless the user scrolled up.
@@ -62,6 +78,9 @@
     {#if i === 0 || dayKey(buffer.lines[i - 1].time) !== dayKey(line.time)}
       <div class="day"><span>{dayLabel(line.time)}</span></div>
     {/if}
+    {#if i === firstUnread}
+      <div class="unread" role="separator" aria-label="New messages"><span>New messages</span></div>
+    {/if}
     <div class="line {line.kind}" class:own={line.own} class:highlight={line.highlight}>
       <time title={new Date(line.time).toLocaleString()}>{time(line.time)}</time>
       {#if line.kind === 'message' || line.kind === 'notice'}
@@ -97,6 +116,20 @@
     color: var(--fg-faint);
     font-size: 12px;
     padding: 8px;
+  }
+  .unread {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin: 8px 16px 4px;
+    color: var(--highlight);
+    font-size: 11px;
+    font-weight: 600;
+  }
+  .unread::after {
+    content: '';
+    flex: 1;
+    border-top: 1px solid var(--highlight);
   }
   .day {
     display: flex;

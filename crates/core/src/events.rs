@@ -62,6 +62,13 @@ pub enum CoreEvent {
         fingerprint: String,
         reason: String,
     },
+    /// Everything in `buffer` up to `time` (ms) has been read, here or on
+    /// another client (IRCv3 read markers).
+    ReadMarker {
+        network: NetworkId,
+        buffer: String,
+        time: i64,
+    },
     /// Show this buffer (e.g. after `/query nick`).
     BufferOpened {
         network: NetworkId,

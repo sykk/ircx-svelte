@@ -28,7 +28,9 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 use crate::input::Action;
-use crate::network::{NetworkState, Resume, contains_word, monitor_commands, server_line};
+use crate::network::{
+    NetworkState, Resume, contains_word, iso_time, monitor_commands, server_line,
+};
 use crate::secrets::{KeyringSecrets, MemorySecrets, Secrets, sasl_key, server_key};
 
 #[derive(Debug, thiserror::Error)]
@@ -102,6 +104,8 @@ struct Net {
     joined: Vec<String>,
     /// Watched nicks known to be online on the current connection.
     online: Vec<String>,
+    /// The server syncs read markers (`draft/read-marker` enabled).
+    read_markers: bool,
     client: Option<Client>,
     /// Set while a connection task runs; cancelling stops reconnects.
     cancel: Option<CancellationToken>,
@@ -564,6 +568,16 @@ impl Core {
                         match &event {
                             Event::Registered { .. } => attempt = 0,
                             Event::StsUpgrade { port } => sts_port = Some(*port),
+                            Event::CapsEnabled(caps)
+                                if caps.iter().any(|c| c == "draft/read-marker") =>
+                            {
+                                let _ = self.with_net(id, |n| n.read_markers = true);
+                            }
+                            Event::CapsDisabled(caps)
+                                if caps.iter().any(|c| c == "draft/read-marker") =>
+                            {
+                                let _ = self.with_net(id, |n| n.read_markers = false);
+                            }
                             _ => {}
                         }
                         for e in state.handle(event) {
@@ -573,7 +587,10 @@ impl Core {
                             let _ = client.send(m);
                         }
                     }
-                    let _ = self.with_net(id, |n| n.client = None);
+                    let _ = self.with_net(id, |n| {
+                        n.client = None;
+                        n.read_markers = false;
+                    });
                 }
                 Err(irc_client::Error::UntrustedCert {
                     fingerprint,
@@ -702,6 +719,11 @@ impl Core {
 
     /// Updates bookkeeping for an event, stores lines, and forwards it.
     fn process(&self, id: NetworkId, mut event: CoreEvent) {
+        if let CoreEvent::ReadMarker { buffer, time, .. } = &event
+            && !self.sync_read_marker(id, buffer, *time)
+        {
+            return;
+        }
         let mut settings_changed = false;
         let _ = self.with_net(id, |n| match &mut event {
             CoreEvent::Status { status, .. } => {
@@ -927,6 +949,56 @@ impl Core {
         Ok(())
     }
 
+    /// Marks `buffer` read up to `time` (ms): saved, sent to the server so
+    /// your other clients know, and announced. A marker never moves back.
+    pub fn mark_read(&self, id: NetworkId, buffer: &str, time: i64) -> Result<()> {
+        let key = buffer_key(buffer);
+        if !self.inner.store.set_read_time(id.0, &key, buffer, time)? {
+            return Ok(());
+        }
+        self.send_read_marker(id, buffer, time);
+        self.emit(CoreEvent::ReadMarker {
+            network: id,
+            buffer: buffer.to_owned(),
+            time,
+        });
+        Ok(())
+    }
+
+    fn send_read_marker(&self, id: NetworkId, buffer: &str, time: i64) {
+        if buffer == SERVER_BUFFER {
+            return;
+        }
+        if let Ok((Some(client), true)) = self.with_net(id, |n| (n.client.clone(), n.read_markers))
+        {
+            let _ = client.send(Message::new(
+                "MARKREAD",
+                [buffer.to_owned(), format!("timestamp={}", iso_time(time))],
+            ));
+        }
+    }
+
+    /// Applies a read marker from the server: adopts it if it's newer than
+    /// ours, or sends ours back if ours is newer (read while offline).
+    /// Returns whether the event should go on to the UI.
+    fn sync_read_marker(&self, id: NetworkId, buffer: &str, time: i64) -> bool {
+        let key = buffer_key(buffer);
+        let store = &self.inner.store;
+        if time > 0
+            && store
+                .set_read_time(id.0, &key, buffer, time)
+                .unwrap_or(false)
+        {
+            return true;
+        }
+        if let Ok(Some(local)) = store.read_time(id.0, &key)
+            && local > time
+        {
+            self.send_read_marker(id, buffer, local);
+        }
+        false
+    }
+
     /// Leaves the channel (if joined) and hides the buffer until it gets a new message.
     pub fn close_buffer(&self, id: NetworkId, buffer: &str) -> Result<()> {
         if buffer == SERVER_BUFFER {
@@ -999,6 +1071,7 @@ impl Net {
             server_name: None,
             joined: Vec::new(),
             online: Vec::new(),
+            read_markers: false,
             client: None,
             cancel: None,
         }
