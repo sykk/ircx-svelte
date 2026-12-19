@@ -130,6 +130,84 @@ pub struct AppSettings {
     pub close_to_tray: bool,
     /// Let people see when you're typing to them (IRCv3 `+typing`).
     pub send_typing: bool,
+    /// How the window looks (the Appearance page). Saved on its own with
+    /// [`crate::Core::set_appearance`].
+    pub appearance: Appearance,
+}
+
+/// How the window looks. Only the UI reads these; the core keeps them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Appearance {
+    /// "system", "dark", "light", or the folder name of an installed theme.
+    pub theme: String,
+    /// An accent swatch's name, or `None` for the theme's own.
+    pub accent: Option<String>,
+    /// "compact", "comfortable" or "spacious".
+    pub density: String,
+    /// "off", "short" (14:05) or "seconds" (14:05:09).
+    pub timestamps: String,
+    /// "system", "12h" or "24h".
+    pub clock: String,
+    pub nick_colors: bool,
+    /// Colours, bold, italics and so on sent in messages.
+    pub irc_formatting: bool,
+    /// Message text size in px.
+    pub text_size: u8,
+    /// Whole-window scale in percent.
+    pub scale: u16,
+    pub compact_sidebar: bool,
+}
+
+impl Default for Appearance {
+    fn default() -> Self {
+        Self {
+            theme: "system".into(),
+            accent: None,
+            density: "comfortable".into(),
+            timestamps: "short".into(),
+            clock: "system".into(),
+            nick_colors: true,
+            irc_formatting: true,
+            text_size: 14,
+            scale: 100,
+            compact_sidebar: false,
+        }
+    }
+}
+
+impl Appearance {
+    /// Unknown choices go back to their defaults; sizes stay in range.
+    pub(crate) fn normalized(mut self) -> Self {
+        let d = Self::default();
+        let pick = |v: String, allowed: &[&str], default: String| {
+            if allowed.contains(&v.as_str()) {
+                v
+            } else {
+                default
+            }
+        };
+        self.density = pick(
+            self.density,
+            &["compact", "comfortable", "spacious"],
+            d.density,
+        );
+        self.timestamps = pick(self.timestamps, &["off", "short", "seconds"], d.timestamps);
+        self.clock = pick(self.clock, &["system", "12h", "24h"], d.clock);
+        let theme = self.theme.trim();
+        self.theme = if theme.is_empty() || theme.contains(['/', '\\']) || theme.starts_with('.') {
+            d.theme
+        } else {
+            theme.to_owned()
+        };
+        self.accent = self
+            .accent
+            .map(|a| a.trim().to_owned())
+            .filter(|a| !a.is_empty());
+        self.text_size = self.text_size.clamp(11, 20);
+        self.scale = self.scale.clamp(70, 200);
+        self
+    }
 }
 
 impl Default for AppSettings {
@@ -143,6 +221,7 @@ impl Default for AppSettings {
             quiet_hours: None,
             close_to_tray: true,
             send_typing: true,
+            appearance: Appearance::default(),
         }
     }
 }
@@ -167,6 +246,7 @@ impl QuietHours {
 
 impl AppSettings {
     pub(crate) fn normalized(mut self) -> Self {
+        self.appearance = self.appearance.normalized();
         self.highlight_words = clean_list(self.highlight_words);
         self.hushed_nicks = clean_list(self.hushed_nicks);
         let hhmm = |t: &str| {

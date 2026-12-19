@@ -1,13 +1,14 @@
 // Hide the console window on Windows release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod themes;
 mod tray;
 
 use std::collections::{HashMap, HashSet};
 
 use chat_core::{
-    AppSettings, BouncerNetworkForm, Core, CoreEvent, NetworkForm, NetworkId, NetworkInfo,
-    Snapshot, Status, StoredMessage, TypingState,
+    AppSettings, Appearance, BouncerNetworkForm, Core, CoreEvent, NetworkForm, NetworkId,
+    NetworkInfo, Snapshot, Status, StoredMessage, TypingState,
 };
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
 use tauri_plugin_notification::NotificationExt;
@@ -215,6 +216,34 @@ struct AppSettingsView {
     tray_available: bool,
 }
 
+/// Saves how the window looks.
+#[tauri::command]
+async fn set_appearance(core: State<'_, Core>, appearance: Appearance) -> CmdResult<Appearance> {
+    core.set_appearance(appearance).map_err(err)
+}
+
+/// The installed themes (see `themes.rs`).
+#[tauri::command]
+async fn themes(app: AppHandle) -> CmdResult<Vec<themes::ThemeSource>> {
+    themes::read(&themes::directory(&app)?)
+}
+
+/// Copies a theme folder in and returns its id.
+#[tauri::command]
+async fn install_theme(app: AppHandle, source: String) -> CmdResult<String> {
+    themes::install(&themes::directory(&app)?, std::path::Path::new(&source))
+}
+
+/// Opens the themes folder in the file manager.
+#[tauri::command]
+async fn open_themes_folder(app: AppHandle) -> CmdResult<()> {
+    use tauri_plugin_opener::OpenerExt;
+    let dir = themes::directory(&app)?;
+    app.opener()
+        .open_path(dir.to_string_lossy(), None::<&str>)
+        .map_err(|e| format!("Couldn't open {}: {e}", dir.display()))
+}
+
 #[tauri::command]
 async fn app_settings(
     core: State<'_, Core>,
@@ -396,6 +425,7 @@ fn main() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
             migrate_legacy_data_dir(&data_dir);
@@ -412,6 +442,7 @@ fn main() {
 
             let has_tray = tray::create(app.handle());
             app.manage(tray::TrayState { enabled: has_tray });
+            themes::watch(app.handle().clone());
 
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -454,6 +485,10 @@ fn main() {
             set_watched,
             app_settings,
             set_app_settings,
+            set_appearance,
+            themes,
+            install_theme,
+            open_themes_folder,
         ])
         .build(tauri::generate_context!())
         .expect("error while building the app");

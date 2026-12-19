@@ -27,7 +27,9 @@ use irc_client::proto::casemap::CaseMapping;
 use irc_client::proto::{Message, format, split};
 use irc_client::{Client, Config, Event, Sasl};
 use serde::Serialize;
-pub use settings::{AppSettings, NetworkForm, NetworkInfo, NetworkSettings, QuietHours};
+pub use settings::{
+    AppSettings, Appearance, NetworkForm, NetworkInfo, NetworkSettings, QuietHours,
+};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
@@ -249,7 +251,21 @@ impl Core {
     }
 
     /// Saves app-wide settings and returns them as stored (cleaned up).
-    pub fn set_app_settings(&self, settings: AppSettings) -> Result<AppSettings> {
+    /// Saves app settings, except the appearance (see [`Core::set_appearance`]),
+    /// which a page holding an older copy must not undo.
+    pub fn set_app_settings(&self, mut settings: AppSettings) -> Result<AppSettings> {
+        settings.appearance = self.inner.app.lock().unwrap().appearance.clone();
+        self.save_app_settings(settings)
+    }
+
+    /// Saves how the window looks.
+    pub fn set_appearance(&self, appearance: Appearance) -> Result<Appearance> {
+        let mut settings = self.inner.app.lock().unwrap().clone();
+        settings.appearance = appearance;
+        Ok(self.save_app_settings(settings)?.appearance)
+    }
+
+    fn save_app_settings(&self, settings: AppSettings) -> Result<AppSettings> {
         let settings = settings.normalized();
         let json =
             serde_json::to_string(&settings).map_err(|e| CoreError::Internal(e.to_string()))?;
@@ -1590,6 +1606,39 @@ mod tests {
         assert!(validate(NetworkSettings::new("", 6697, true, "me")).is_err());
         assert!(validate(NetworkSettings::new("h", 0, true, "me")).is_err());
         assert!(validate(NetworkSettings::new("h", 1, true, "bad nick")).is_err());
+    }
+
+    #[test]
+    fn appearance_saves_on_its_own() {
+        let core = Core::in_memory();
+        let saved = core
+            .set_appearance(Appearance {
+                theme: "cyberpunk".into(),
+                density: "bogus".into(),
+                text_size: 99,
+                ..Appearance::default()
+            })
+            .unwrap();
+        assert_eq!(saved.theme, "cyberpunk");
+        assert_eq!(saved.density, "comfortable", "unknown choices fall back");
+        assert_eq!(saved.text_size, 20, "sizes stay in range");
+
+        // A page holding an older copy of the settings can't undo it.
+        let stale = AppSettings {
+            send_typing: false,
+            ..AppSettings::default()
+        };
+        let after = core.set_app_settings(stale).unwrap();
+        assert!(!after.send_typing);
+        assert_eq!(after.appearance.theme, "cyberpunk");
+        assert_eq!(core.app_settings().appearance.theme, "cyberpunk");
+
+        let bad = Appearance {
+            theme: "../etc".into(),
+            ..Appearance::default()
+        }
+        .normalized();
+        assert_eq!(bad.theme, "system", "a theme is a folder name, not a path");
     }
 
     #[tokio::test]

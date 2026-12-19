@@ -1,8 +1,9 @@
 <script>
   import { tick, untrack } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
-  import { app, loadHistory } from '../state.svelte.js';
-  import { fold, nickColor } from '../lib/irc-format.js';
+  import { formatTime } from '../lib/theme.js';
+  import { app, loadHistory, nickTint } from '../state.svelte.js';
+  import { fold } from '../lib/irc-format.js';
   import RichText from './RichText.svelte';
 
   let { networkId, buffer, onnick, onreply } = $props();
@@ -137,7 +138,7 @@
     if (d.toDateString() === yesterday.toDateString()) return 'Yesterday';
     return d.toLocaleDateString([], { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' });
   }
-  const time = (ms) => new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  const time = (ms) => formatTime(ms, app.appearance);
 </script>
 
 <div class="lines" bind:this={scroller} onscroll={onScroll}>
@@ -161,25 +162,25 @@
         title={parent ? 'Show the message this replies to' : 'Replying to an earlier message (scroll up to load it)'}
         onclick={() => showParent(line.replyTo)}
       >
-        ↪ {#if parent?.redacted}a deleted message{:else if parent}<span style:color={nickColor(parent.nick)}>{parent.nick}</span>
+        ↪ {#if parent?.redacted}a deleted message{:else if parent}<span style:color={nickTint(parent.nick)}>{parent.nick}</span>
           <span class="quote-text">{parent.text}</span>{:else}an earlier message{/if}
       </button>
     {/if}
     <div class="line {line.kind}" class:own={line.own} class:highlight={line.highlight} data-msgid={line.msgid}>
-      <time title={new Date(line.time).toLocaleString()}>{time(line.time)}</time>
+      {#if app.appearance.timestamps !== 'off'}<time title={new Date(line.time).toLocaleString()}>{time(line.time)}</time>{/if}
       {#if line.redacted}
-        <button class="nick" style:color={nickColor(line.nick)} onclick={() => onnick?.(line.nick)}>{line.nick}</button>
+        <button class="nick" style:color={nickTint(line.nick)} onclick={() => onnick?.(line.nick)}>{line.nick}</button>
         <span class="text deleted">
           Message deleted{line.redactedBy && fold(line.redactedBy) !== fold(line.nick ?? '') ? ` by ${line.redactedBy}` : ''}
         </span>
       {:else if line.kind === 'message' || line.kind === 'notice'}
-        <button class="nick" style:color={nickColor(line.nick)} onclick={() => onnick?.(line.nick)}>
+        <button class="nick" style:color={nickTint(line.nick)} onclick={() => onnick?.(line.nick)}>
           {line.kind === 'notice' ? `-${line.nick}-` : line.nick}
         </button>
         <span class="text"><RichText text={line.text} /></span>
       {:else if line.kind === 'action'}
         <span class="text">
-          * <button class="nick inline" style:color={nickColor(line.nick)} onclick={() => onnick?.(line.nick)}>{line.nick}</button>
+          * <button class="nick inline" style:color={nickTint(line.nick)} onclick={() => onnick?.(line.nick)}>{line.nick}</button>
           <RichText text={line.text} />
         </span>
       {:else}
@@ -244,6 +245,7 @@
 <style>
   .lines {
     flex: 1;
+    font-size: var(--text-size);
     overflow-y: auto;
     /* Older lines are added above: we keep the view in place ourselves. */
     overflow-anchor: none;
@@ -290,7 +292,7 @@
     position: relative;
     display: flex;
     gap: 8px;
-    padding: 2px 16px;
+    padding: var(--line-pad) 16px;
     line-height: 1.45;
   }
   .line:global(.flash) {
@@ -417,7 +419,7 @@
   }
   time {
     color: var(--fg-faint);
-    font-size: 12px;
+    font-size: 0.85em;
     font-variant-numeric: tabular-nums;
     flex-shrink: 0;
     padding-top: 1px;

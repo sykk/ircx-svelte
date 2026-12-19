@@ -2,7 +2,8 @@
 
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { fold } from './lib/irc-format.js';
+import { fold, nickColor } from './lib/irc-format.js';
+import { DEFAULT_APPEARANCE, parseTheme } from './lib/theme.js';
 
 export const SERVER_BUFFER = '*server*';
 const MAX_LINES = 3000;
@@ -22,7 +23,52 @@ export const app = $state({
   settings: null,
   /** On the Networks page: null for the list, or { network: id | null } for its form. */
   setup: null,
+  /** How the window looks (the Appearance page; src/lib/theme.js). */
+  appearance: { ...DEFAULT_APPEARANCE },
+  /** Installed themes that loaded, and those that didn't (with `problems`). */
+  themes: [],
+  brokenThemes: [],
 });
+
+/** A nick's colour, or null when nick colours are off. */
+export const nickTint = (nick) => (app.appearance.nickColors ? nickColor(nick) : null);
+
+function setThemes(sources) {
+  const parsed = sources.map(parseTheme);
+  app.themes = parsed.filter((t) => !t.problems.length);
+  app.brokenThemes = parsed.filter((t) => t.problems.length);
+}
+
+/** Reads the themes folder again (the folder is also watched, but this is
+ *  at once). */
+export async function reloadThemes() {
+  setThemes(await invoke('themes'));
+}
+
+/** Changes and saves the appearance; on failure, puts the old one back and
+ *  throws why. */
+export async function setAppearance(change) {
+  const before = $state.snapshot(app.appearance);
+  Object.assign(app.appearance, change);
+  try {
+    app.appearance = await invoke('set_appearance', { appearance: $state.snapshot(app.appearance) });
+  } catch (e) {
+    app.appearance = before;
+    throw e;
+  }
+}
+
+/** Reads the appearance and the installed themes, and follows the themes
+ *  folder. Failing here only means the default look. */
+async function loadAppearance() {
+  await listen('themes-changed', (e) => setThemes(e.payload));
+  const [settings, themes] = await Promise.allSettled([invoke('app_settings'), invoke('themes')]);
+  if (themes.status === 'fulfilled') setThemes(themes.value);
+  else console.error('could not read the themes', themes.reason);
+  if (settings.status === 'fulfilled' && settings.value.appearance) {
+    app.appearance = { ...DEFAULT_APPEARANCE, ...settings.value.appearance };
+  }
+}
 
 /** Opens settings, optionally at a network's form (`network: null` adds one). */
 export function openSettings(section = 'notifications', setup = null) {
@@ -507,6 +553,7 @@ export async function init() {
   const queued = [];
   let live = false;
   await listen('core-event', (e) => (live ? applyEvent(e.payload) : queued.push(e.payload)));
+  await loadAppearance().catch((e) => console.error('could not load the appearance', e));
   try {
     const snap = await invoke('snapshot');
     for (const net of snap.networks) {

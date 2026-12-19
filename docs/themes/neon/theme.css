@@ -1,0 +1,23 @@
+/* A dark theme with a neon accent. Only custom properties in :root blocks
+ * are read; anything a theme leaves out keeps the built-in dark value. */
+:root {
+  --bg: #0a0d12;
+  --bg-sidebar: #0d1117;
+  --bg-elevated: #12161d;
+  --bg-overlay: #171c24;
+  --bg-hover: #1a1f28;
+  --bg-active: #1f2733;
+  --border: #1a1f27;
+  --border-strong: #313a46;
+  --fg: #d4dae3;
+  --fg-muted: #9aa4b0;
+  --fg-faint: #6e7781;
+  --accent: #00c2a8;
+  --accent-text: #5cffea;
+  --link: #58a6ff;
+  --ok: #3fb950;
+  --warn: #d29922;
+  --error: #f85149;
+  --highlight: #f85149;
+  --highlight-bg: #f851491a;
+}
