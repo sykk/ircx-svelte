@@ -6,8 +6,8 @@ mod tray;
 use std::collections::{HashMap, HashSet};
 
 use chat_core::{
-    AppSettings, Core, CoreEvent, NetworkForm, NetworkId, NetworkInfo, Snapshot, Status,
-    StoredMessage, TypingState,
+    AppSettings, BouncerNetworkForm, Core, CoreEvent, NetworkForm, NetworkId, NetworkInfo,
+    Snapshot, Status, StoredMessage, TypingState,
 };
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
 use tauri_plugin_notification::NotificationExt;
@@ -80,6 +80,26 @@ async fn redact(
 ) -> CmdResult<()> {
     core.redact(network, &buffer, &msgid, reason.as_deref())
         .map_err(err)
+}
+
+/// Adds a network to a soju bouncer account.
+#[tauri::command]
+async fn bouncer_add(
+    core: State<'_, Core>,
+    account: NetworkId,
+    form: BouncerNetworkForm,
+) -> CmdResult<()> {
+    core.bouncer_add(account, form).map_err(err)
+}
+
+/// Changes a network on its soju bouncer.
+#[tauri::command]
+async fn bouncer_update(
+    core: State<'_, Core>,
+    network: NetworkId,
+    form: BouncerNetworkForm,
+) -> CmdResult<()> {
+    core.bouncer_update(network, form).map_err(err)
 }
 
 #[tauri::command]
@@ -408,6 +428,8 @@ fn main() {
             react,
             typing,
             redact,
+            bouncer_add,
+            bouncer_update,
             set_watched,
             app_settings,
             set_app_settings,

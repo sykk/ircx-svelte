@@ -8,8 +8,13 @@ set -euo pipefail
 NAME=ircx-ergo
 IMAGE=ghcr.io/ergochat/ergo:stable
 # Settings beyond Ergo's defaults, as environment overrides:
-#   message deletion (draft/message-redaction) for your own messages.
-SETTINGS=(-e ERGO__HISTORY__RETENTION__ALLOW_INDIVIDUAL_DELETE=true)
+#   message deletion (draft/message-redaction) for your own messages;
+#   no per-IP connection limits: every test connection (and soju's, from
+#   scripts/soju.sh) comes from the same Docker address.
+SETTINGS=(
+  -e ERGO__HISTORY__RETENTION__ALLOW_INDIVIDUAL_DELETE=true
+  -e 'ERGO__SERVER__IP_LIMITS={count: false, throttle: false}'
+)
 
 if [[ "${1:-}" == "stop" ]]; then
   docker rm -f "$NAME" >/dev/null && echo "stopped $NAME"

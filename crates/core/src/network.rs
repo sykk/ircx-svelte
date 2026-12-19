@@ -4,6 +4,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use irc_client::Event;
+
+use crate::bouncer::{self, BouncerUpdate};
 use irc_client::proto::{Message, Source, format, isupport::ISupport, modes};
 
 use crate::events::{
@@ -60,6 +62,13 @@ pub(crate) struct NetworkState {
     multiline: Option<MultilineLimits>,
     /// Its value from CAP LS, kept until the cap is enabled.
     multiline_offer: Option<MultilineLimits>,
+    /// `soju.im/bouncer-networks` and `-notify` are enabled.
+    bouncer: bool,
+    bouncer_notify: bool,
+    /// Registration has finished (end of MOTD), so ISUPPORT is known.
+    welcomed: bool,
+    /// What the bouncer said about its networks, for the core to apply.
+    bouncer_updates: Vec<BouncerUpdate>,
 }
 
 /// An open BATCH. Multiline batches collect their messages until they close.
@@ -70,6 +79,9 @@ struct Batch {
     open: Message,
     lines: Vec<Message>,
 }
+
+/// The batch type of a bouncer's network list.
+const BOUNCER_BATCH: &str = "soju.im/bouncer-networks";
 
 /// Most lines kept for one incoming multiline batch (servers enforce their
 /// own, smaller limit; this only bounds memory).
@@ -112,6 +124,10 @@ impl NetworkState {
             redaction: false,
             multiline: None,
             multiline_offer: None,
+            bouncer: false,
+            bouncer_notify: false,
+            welcomed: false,
+            bouncer_updates: Vec::new(),
         }
     }
 
@@ -203,6 +219,17 @@ impl NetworkState {
     }
 
     /// Messages the state wants sent to the server.
+    pub(crate) fn take_bouncer_updates(&mut self) -> Vec<BouncerUpdate> {
+        std::mem::take(&mut self.bouncer_updates)
+    }
+
+    /// This connection is a soju account, not bound to one of its networks:
+    /// it lists and manages the account's networks. Known once registered
+    /// (soju only takes BIND before that, and ISUPPORT says if we're bound).
+    fn bouncer_account(&self) -> bool {
+        self.bouncer && self.welcomed && self.isupport.get("BOUNCER_NETID").is_none()
+    }
+
     pub(crate) fn take_outgoing(&mut self) -> Vec<Message> {
         std::mem::take(&mut self.outgoing)
     }
@@ -271,6 +298,12 @@ impl NetworkState {
                     // No usable limits: don't send batches (still receive them).
                     self.multiline = self.multiline_offer;
                 }
+                if caps.iter().any(|c| c == "soju.im/bouncer-networks") {
+                    self.bouncer = true;
+                }
+                if caps.iter().any(|c| c == "soju.im/bouncer-networks-notify") {
+                    self.bouncer_notify = true;
+                }
                 if caps.iter().any(|c| {
                     c == "message-tags" || c == "draft/message-redaction" || c == "draft/multiline"
                 }) {
@@ -296,6 +329,12 @@ impl NetworkState {
                 }
                 if caps.iter().any(|c| c == "draft/multiline") {
                     self.multiline = None;
+                }
+                if caps.iter().any(|c| c == "soju.im/bouncer-networks") {
+                    self.bouncer = false;
+                }
+                if caps.iter().any(|c| c == "soju.im/bouncer-networks-notify") {
+                    self.bouncer_notify = false;
                 }
                 if caps.iter().any(|c| {
                     c == "message-tags" || c == "draft/message-redaction" || c == "draft/multiline"
@@ -338,6 +377,7 @@ impl NetworkState {
             }
             Event::Message(msg) => self.on_message(msg, &mut out),
             Event::Disconnected { error } => {
+                self.welcomed = false;
                 self.channels.clear();
                 self.pending_names.clear();
                 self.auto_who.clear();
@@ -369,6 +409,30 @@ impl NetworkState {
                 batch.lines.push(msg);
             }
             return;
+        }
+        // BOUNCER NETWORK <netid> <attributes>: a line of the network list, or
+        // (outside one) a network added, changed or deleted.
+        if msg.command == "BOUNCER" {
+            if msg.param(0) == Some("NETWORK")
+                && self.bouncer_account()
+                && let (Some(netid), Some(attrs)) = (msg.param(1), msg.param(2))
+            {
+                let netid = netid.to_owned();
+                let listed = msg
+                    .tags
+                    .get("batch")
+                    .and_then(|r| self.batches.get_mut(r))
+                    .filter(|b| b.kind == BOUNCER_BATCH);
+                if let Some(batch) = listed {
+                    batch.lines.push(msg.clone());
+                } else if attrs == "*" {
+                    self.bouncer_updates.push(BouncerUpdate::Deleted(netid));
+                } else {
+                    self.bouncer_updates
+                        .push(BouncerUpdate::Changed(netid, bouncer::parse_attrs(attrs)));
+                }
+            }
+            return; // replies to our own requests say nothing new
         }
         self.replaying = msg
             .tags
@@ -707,7 +771,13 @@ impl NetworkState {
             // End of MOTD / no MOTD: registration is done.
             "376" | "422" => {
                 self.default_line(&msg, out);
+                self.welcomed = true;
                 out.push(self.features());
+                // Without notifications, the list has to be asked for.
+                if self.bouncer_account() && !self.bouncer_notify {
+                    self.outgoing
+                        .push(Message::new("BOUNCER", ["LISTNETWORKS"]));
+                }
                 self.send_monitor(out);
                 for q in std::mem::take(&mut self.queries) {
                     self.request_history(&q);
@@ -820,6 +890,18 @@ impl NetworkState {
         let Some(batch) = self.batches.remove(r) else {
             return;
         };
+        if batch.kind == BOUNCER_BATCH {
+            let networks = batch
+                .lines
+                .iter()
+                .filter_map(|m| {
+                    let netid = m.param(1)?.to_owned();
+                    Some((netid, bouncer::parse_attrs(m.param(2)?)))
+                })
+                .collect();
+            self.bouncer_updates.push(BouncerUpdate::List(networks));
+            return;
+        }
         if batch.kind != "draft/multiline" {
             return;
         }
@@ -883,6 +965,7 @@ impl NetworkState {
             redaction: self.redaction,
             // Batches carry our reply tag and are echoed with tags.
             multiline: self.multiline.filter(|_| self.message_tags),
+            bouncer: self.bouncer_account(),
         }
     }
 
@@ -1520,6 +1603,111 @@ mod tests {
         assert!(ev.iter().any(
             |e| matches!(e, CoreEvent::Features { multiline: Some(l), .. } if l.max_lines == 100)
         ));
+    }
+
+    fn bouncer_state(caps: &[&str], isupport: &str) -> NetworkState {
+        let mut s = NetworkState::new(NetworkId(1), "me".into());
+        s.handle(Event::CapsEnabled(
+            caps.iter().map(|c| c.to_string()).collect(),
+        ));
+        feed(&mut s, &format!(":soju 005 me {isupport} :are supported"));
+        s
+    }
+
+    #[test]
+    fn bouncer_account_lists_its_networks() {
+        let mut s = bouncer_state(
+            &[
+                "soju.im/bouncer-networks",
+                "soju.im/bouncer-networks-notify",
+            ],
+            "CASEMAPPING=ascii",
+        );
+        assert!(!s.bouncer_account(), "only once registered");
+        let end = feed(&mut s, ":soju 422 me :No MOTD");
+        assert!(
+            end.iter()
+                .any(|e| matches!(e, CoreEvent::Features { bouncer: true, .. }))
+        );
+        assert!(
+            sent(&mut s).is_empty(),
+            "notifications send the list unasked"
+        );
+
+        feed(&mut s, "BATCH +1 soju.im/bouncer-networks");
+        feed(
+            &mut s,
+            "@batch=1 BOUNCER NETWORK 42 name=Libera\\sChat;state=connected",
+        );
+        feed(&mut s, "@batch=1 BOUNCER NETWORK 43 host=irc.oftc.net");
+        assert!(
+            s.take_bouncer_updates().is_empty(),
+            "nothing until the list ends"
+        );
+        feed(&mut s, "BATCH -1");
+        assert_eq!(
+            s.take_bouncer_updates(),
+            [BouncerUpdate::List(vec![
+                (
+                    "42".into(),
+                    vec![
+                        ("name".into(), Some("Libera Chat".into())),
+                        ("state".into(), Some("connected".into())),
+                    ]
+                ),
+                (
+                    "43".into(),
+                    vec![("host".into(), Some("irc.oftc.net".into()))]
+                ),
+            ])]
+        );
+
+        let ev = feed(&mut s, "BOUNCER NETWORK 42 error;state=disconnected");
+        assert!(lines(&ev).is_empty());
+        feed(&mut s, "BOUNCER NETWORK 43 *");
+        feed(&mut s, "BOUNCER ADDNETWORK 44"); // a reply: nothing to do
+        assert_eq!(
+            s.take_bouncer_updates(),
+            [
+                BouncerUpdate::Changed(
+                    "42".into(),
+                    vec![
+                        ("error".into(), None),
+                        ("state".into(), Some("disconnected".into())),
+                    ]
+                ),
+                BouncerUpdate::Deleted("43".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn bouncer_without_notify_asks_for_the_list() {
+        let mut s = bouncer_state(&["soju.im/bouncer-networks"], "CASEMAPPING=ascii");
+        feed(&mut s, ":soju 376 me :End of MOTD");
+        assert_eq!(sent(&mut s), ["BOUNCER LISTNETWORKS"]);
+    }
+
+    #[test]
+    fn bound_connections_are_not_accounts() {
+        let mut s = bouncer_state(
+            &[
+                "soju.im/bouncer-networks",
+                "soju.im/bouncer-networks-notify",
+            ],
+            "BOUNCER_NETID=42",
+        );
+        let end = feed(&mut s, ":soju 422 me :No MOTD");
+        assert!(
+            end.iter()
+                .any(|e| matches!(e, CoreEvent::Features { bouncer: false, .. }))
+        );
+        feed(&mut s, "BOUNCER NETWORK 42 state=connected");
+        assert!(s.take_bouncer_updates().is_empty());
+        // Nor is a server without the cap.
+        let mut plain = NetworkState::new(NetworkId(1), "me".into());
+        feed(&mut plain, "BOUNCER NETWORK 1 name=x");
+        assert!(plain.take_bouncer_updates().is_empty());
     }
 
     #[test]

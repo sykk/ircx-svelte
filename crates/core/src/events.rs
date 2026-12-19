@@ -94,6 +94,9 @@ pub enum CoreEvent {
         /// Several lines can go as one message (`draft/multiline`), within
         /// these limits.
         multiline: Option<MultilineLimits>,
+        /// The connection is a soju account that can list and manage its
+        /// networks (`soju.im/bouncer-networks`).
+        bouncer: bool,
     },
     /// A message was deleted (by its sender, or a channel operator).
     Redacted {

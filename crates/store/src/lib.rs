@@ -129,11 +129,13 @@ impl Store {
 
     /// A throwaway database, for tests.
     pub fn in_memory() -> Result<Self> {
-        // A shared in-memory database so the reader and writer see the same data.
+        // A shared in-memory database so the reader and writer see the same
+        // data, named uniquely so stores opened at once (tests) stay apart.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let name = format!(
-            "file:chatstore-{}-{:?}?mode=memory&cache=shared",
+            "file:chatstore-{}-{}?mode=memory&cache=shared",
             std::process::id(),
-            std::time::Instant::now()
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         );
         let flags = rusqlite::OpenFlags::default() | rusqlite::OpenFlags::SQLITE_OPEN_URI;
         let reader = Connection::open_with_flags(&name, flags)?;

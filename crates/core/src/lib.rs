@@ -5,6 +5,7 @@
 //! here knows about the UI toolkit, so the same core could later run headless
 //! as an always-on daemon.
 
+mod bouncer;
 pub mod events;
 pub mod input;
 mod network;
@@ -30,6 +31,7 @@ pub use settings::{AppSettings, NetworkForm, NetworkInfo, NetworkSettings, Quiet
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
+pub use crate::bouncer::BouncerNetworkForm;
 use crate::input::Action;
 use crate::network::{
     NetworkState, Resume, contains_word, iso_time, monitor_commands, server_line,
@@ -144,6 +146,8 @@ pub struct NetworkSnapshot {
     pub redaction: bool,
     /// Several lines go as one message (`draft/multiline`), within these limits.
     pub multiline: Option<MultilineLimits>,
+    /// A soju account that can add and change networks right now.
+    pub bouncer: bool,
 }
 
 struct Net {
@@ -162,6 +166,8 @@ struct Net {
     typing: bool,
     redaction: bool,
     multiline: Option<MultilineLimits>,
+    /// Connected as a soju account that manages its networks.
+    bouncer: bool,
     client: Option<Client>,
     /// Set while a connection task runs; cancelling stops reconnects.
     cancel: Option<CancellationToken>,
@@ -367,6 +373,7 @@ impl Core {
                 typing,
                 redaction,
                 multiline,
+                bouncer,
             ) = self.with_net(id, |n| {
                 (
                     n.status.clone(),
@@ -379,6 +386,7 @@ impl Core {
                     n.typing,
                     n.redaction,
                     n.multiline,
+                    n.bouncer,
                 )
             })?;
             networks.push(NetworkSnapshot {
@@ -393,6 +401,7 @@ impl Core {
                 typing,
                 redaction,
                 multiline,
+                bouncer,
             });
         }
         let store = self.inner.store.clone();
@@ -403,7 +412,8 @@ impl Core {
     }
 
     pub async fn add_network(&self, form: NetworkForm) -> Result<NetworkInfo> {
-        let settings = validate(form.settings)?;
+        let mut settings = validate(form.settings)?;
+        settings.bouncer = None; // only the bouncer creates those
         let json =
             serde_json::to_string(&settings).map_err(|e| CoreError::Internal(e.to_string()))?;
         let id = NetworkId(self.inner.store.add_network(&json)?);
@@ -426,8 +436,9 @@ impl Core {
     /// Saves new settings. A running connection keeps its old settings until
     /// it reconnects.
     pub async fn update_network(&self, id: NetworkId, form: NetworkForm) -> Result<NetworkInfo> {
-        let settings = validate(form.settings)?;
+        let mut settings = validate(form.settings)?;
         let (old_monitor, client) = self.with_net(id, |n| {
+            bouncer::keep_link(&n.settings, &mut settings);
             let old = std::mem::replace(&mut n.settings, settings.clone()).monitor;
             (old, n.client.clone())
         })?;
@@ -447,7 +458,19 @@ impl Core {
     }
 
     /// Disconnects and deletes a network, its history and its passwords.
+    /// A bouncer account takes its networks with it. A bouncer network is
+    /// deleted on the bouncer, and goes once the bouncer confirms.
     pub async fn remove_network(&self, id: NetworkId) -> Result<()> {
+        if self.with_net(id, |n| n.settings.bouncer.is_some())? {
+            return self.bouncer_delete(id);
+        }
+        for child in self.bouncer_networks(id).into_values() {
+            self.remove_local(child).await?;
+        }
+        self.remove_local(id).await
+    }
+
+    async fn remove_local(&self, id: NetworkId) -> Result<()> {
         let _ = self.disconnect(id, None);
         self.nets().remove(&id).ok_or(CoreError::UnknownNetwork)?;
         let store = self.inner.store.clone();
@@ -660,6 +683,9 @@ impl Core {
                         for e in state.handle(event) {
                             self.process(id, e);
                         }
+                        for update in state.take_bouncer_updates() {
+                            self.apply_bouncer(id, update).await;
+                        }
                         for m in state.take_outgoing() {
                             let _ = client.send(m);
                         }
@@ -672,6 +698,7 @@ impl Core {
                         n.typing = false;
                         n.redaction = false;
                         n.multiline = None;
+                        n.bouncer = false;
                     });
                 }
                 Err(irc_client::Error::UntrustedCert {
@@ -780,6 +807,18 @@ impl Core {
     }
 
     async fn build_config(&self, id: NetworkId, s: &NetworkSettings) -> Config {
+        // A bouncer network logs in as its account, then binds to itself.
+        let (login_id, login) = self.login_for(s).unwrap_or_else(|| (id, s.clone()));
+        let mut config = self.login_config(login_id, &login).await;
+        config.nick = s.nick.clone();
+        if let Some(link) = &s.bouncer {
+            config.bouncer_network = Some(link.netid.clone());
+            config.channels.clear(); // the bouncer rejoins them
+        }
+        config
+    }
+
+    async fn login_config(&self, id: NetworkId, s: &NetworkSettings) -> Config {
         let mut config = Config::new(s.host.clone(), s.port, s.tls, s.nick.clone());
         config.tls_verify = s.tls_verify;
         config.tls_pin = s.tls_pin.clone();
@@ -822,9 +861,11 @@ impl Core {
                 typing,
                 redaction,
                 multiline,
+                bouncer,
                 ..
             } => {
                 n.multiline = *multiline;
+                n.bouncer = *bouncer;
                 n.replies = *replies;
                 n.reactions = *reactions;
                 n.typing = *typing;
@@ -1351,6 +1392,7 @@ impl Net {
             typing: false,
             redaction: false,
             multiline: None,
+            bouncer: false,
             client: None,
             cancel: None,
         }
@@ -1481,6 +1523,163 @@ mod tests {
         assert!(validate(NetworkSettings::new("", 6697, true, "me")).is_err());
         assert!(validate(NetworkSettings::new("h", 0, true, "me")).is_err());
         assert!(validate(NetworkSettings::new("h", 1, true, "bad nick")).is_err());
+    }
+
+    #[tokio::test]
+    async fn bouncer_networks_follow_the_account() {
+        use crate::bouncer::{BouncerUpdate, parse_attrs};
+        let core = Core::in_memory();
+        let mut settings = NetworkSettings::new("bnc.example", 6697, true, "me");
+        settings.autoconnect = false;
+        settings.sasl_username = Some("me".into());
+        settings.channels = vec!["#mine".into()];
+        let account = core
+            .add_network(NetworkForm {
+                settings,
+                sasl_password: Some("pw".into()),
+                server_password: None,
+            })
+            .await
+            .unwrap()
+            .id;
+        let list = |ids: &[(&str, &str)]| {
+            BouncerUpdate::List(
+                ids.iter()
+                    .map(|(id, attrs)| (id.to_string(), parse_attrs(attrs)))
+                    .collect(),
+            )
+        };
+        let children = |core: &Core| {
+            let mut v: Vec<(String, NetworkSettings)> = core
+                .nets()
+                .values()
+                .filter_map(|n| {
+                    Some((
+                        n.settings.bouncer.as_ref()?.netid.clone(),
+                        n.settings.clone(),
+                    ))
+                })
+                .collect();
+            v.sort_by(|a, b| a.0.cmp(&b.0));
+            v
+        };
+
+        core.apply_bouncer(
+            account,
+            list(&[
+                (
+                    "42",
+                    "name=Libera\\sChat;host=irc.libera.chat;nickname=me_;state=connected",
+                ),
+                ("43", "host=irc.oftc.net"),
+            ]),
+        )
+        .await;
+        let c = children(&core);
+        assert_eq!(c.len(), 2);
+        assert_eq!(
+            (c[0].1.name.as_str(), c[0].1.nick.as_str()),
+            ("Libera Chat", "me_")
+        );
+        assert_eq!(c[1].1.name, "irc.oftc.net");
+        assert_eq!(c[0].1.bouncer.as_ref().unwrap().account, account);
+        assert_eq!(
+            core.inner.store.networks().unwrap().len(),
+            3,
+            "children are saved"
+        );
+
+        // A child connects to the account's server with the account's login,
+        // bound to itself.
+        let libera = core.bouncer_networks(account)["42"];
+        let config = core.build_config(libera, &c[0].1).await;
+        assert_eq!(
+            (config.host.as_str(), config.port, config.tls),
+            ("bnc.example", 6697, true)
+        );
+        assert_eq!(config.nick, "me_");
+        assert_eq!(config.bouncer_network.as_deref(), Some("42"));
+        assert!(config.channels.is_empty());
+        let sasl = config.sasl.expect("the account's login");
+        assert_eq!(sasl.username, "me");
+
+        // Changes merge; the same list again changes nothing.
+        core.apply_bouncer(
+            account,
+            BouncerUpdate::Changed(
+                "42".into(),
+                parse_attrs("name=Libera;state=disconnected;error=gone"),
+            ),
+        )
+        .await;
+        let c = children(&core);
+        assert_eq!(c[0].1.name, "Libera");
+        let attrs = &c[0].1.bouncer.as_ref().unwrap().attrs;
+        assert_eq!(attrs.get("error").map(String::as_str), Some("gone"));
+        assert_eq!(
+            attrs.get("host").map(String::as_str),
+            Some("irc.libera.chat")
+        );
+
+        // Local edits can't move it off the bouncer or rename it.
+        let mut edit = c[0].1.clone();
+        edit.bouncer = None;
+        edit.name = "Mine".into();
+        edit.host = "elsewhere".into();
+        edit.autoconnect = false;
+        let info = core
+            .update_network(
+                libera,
+                NetworkForm {
+                    settings: edit,
+                    sasl_password: None,
+                    server_password: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(info.settings.bouncer.is_some());
+        assert_eq!(
+            (info.settings.name.as_str(), info.settings.host.as_str()),
+            ("Libera", "bnc.example")
+        );
+        assert!(!info.settings.autoconnect);
+
+        // Deleted, or missing from a full list: removed.
+        core.apply_bouncer(account, BouncerUpdate::Deleted("43".into()))
+            .await;
+        assert_eq!(children(&core).len(), 1);
+        core.apply_bouncer(account, list(&[("44", "host=irc.example.org")]))
+            .await;
+        let c = children(&core);
+        assert_eq!(
+            c.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+            ["44"]
+        );
+
+        // A bound connection's list is ignored.
+        let child = core.bouncer_networks(account)["44"];
+        core.apply_bouncer(child, list(&[("99", "host=x")])).await;
+        assert_eq!(children(&core).len(), 1);
+
+        // Managing networks needs the account connected.
+        assert!(matches!(
+            core.bouncer_delete(child),
+            Err(CoreError::NotConnected)
+        ));
+        assert!(matches!(
+            core.remove_network(child).await,
+            Err(CoreError::NotConnected)
+        ));
+        assert!(matches!(
+            core.bouncer_delete(account),
+            Err(CoreError::Invalid(_))
+        ));
+
+        // Removing the account removes its networks.
+        core.remove_network(account).await.unwrap();
+        assert!(core.snapshot().await.unwrap().networks.is_empty());
+        assert!(core.inner.store.networks().unwrap().is_empty());
     }
 
     #[tokio::test]

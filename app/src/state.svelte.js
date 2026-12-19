@@ -66,6 +66,8 @@ function ensureNetwork(info) {
       redaction: false,
       /** { maxBytes, maxLines } when several lines can go as one message. */
       multiline: null,
+      /** A soju account that can add and change networks right now. */
+      bouncer: false,
     };
     ensureBuffer(info.id, SERVER_BUFFER);
   } else {
@@ -120,8 +122,18 @@ export function presence(n, nick) {
   return n.online.some((o) => fold(o) === key);
 }
 
+/** Networks in order, each bouncer account followed by its networks. */
 export function networkList() {
-  return Object.values(app.networks).sort((a, b) => a.id - b.id);
+  const account = (n) => n.info.settings.bouncer?.account ?? n.id;
+  return Object.values(app.networks).sort(
+    (a, b) => account(a) - account(b) || !!a.info.settings.bouncer - !!b.info.settings.bouncer || a.id - b.id,
+  );
+}
+
+/** For a bouncer network: its account. */
+export function bouncerAccount(n) {
+  const link = n.info.settings.bouncer;
+  return link ? app.networks[link.account] ?? null : null;
 }
 
 export function currentNetwork() {
@@ -287,6 +299,7 @@ export function applyEvent(ev) {
         n.typing = false;
         n.redaction = false;
         n.multiline = null;
+        n.bouncer = false;
         for (const b of Object.values(n.buffers)) {
           b.typing = {};
           b.joined = false;
@@ -303,6 +316,7 @@ export function applyEvent(ev) {
       n.typing = ev.typing;
       n.redaction = ev.redaction;
       n.multiline = ev.multiline ?? null;
+      n.bouncer = ev.bouncer ?? false;
       break;
     }
     case 'redacted': {
@@ -449,6 +463,7 @@ export async function init() {
       n.typing = net.typing ?? false;
       n.redaction = net.redaction ?? false;
       n.multiline = net.multiline ?? null;
+      n.bouncer = net.bouncer ?? false;
       for (const ch of net.joined) ensureBuffer(n.id, ch).joined = true;
     }
     for (const info of snap.buffers) {

@@ -35,6 +35,11 @@ pub struct Config {
     /// Channels to join once registered.
     #[serde(default)]
     pub channels: Vec<String>,
+    /// On a soju bouncer, the network this connection is for: sent as
+    /// `BOUNCER BIND <id>` after logging in, before registration ends
+    /// (`soju.im/bouncer-networks`).
+    #[serde(default)]
+    pub bouncer_network: Option<String>,
 }
 
 impl Config {
@@ -52,6 +57,7 @@ impl Config {
             server_password: None,
             sasl: None,
             channels: Vec::new(),
+            bouncer_network: None,
         }
     }
 

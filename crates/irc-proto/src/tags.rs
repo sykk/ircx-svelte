@@ -49,8 +49,9 @@ impl Tags {
         self.0.iter().map(|(k, v)| (k.as_str(), v.as_deref()))
     }
 
-    /// Parses the tag section, without the leading `@`.
-    pub(crate) fn parse(raw: &str) -> Self {
+    /// Parses the tag section, without the leading `@`. The same format
+    /// carries soju's network attributes.
+    pub fn parse(raw: &str) -> Self {
         let tags = raw
             .split(';')
             .filter(|t| !t.is_empty())

@@ -73,6 +73,8 @@ pub const SUPPORTED: &[&str] = &[
     "multi-prefix",
     "sasl",
     "server-time",
+    "soju.im/bouncer-networks",
+    "soju.im/bouncer-networks-notify",
     "setname",
     "userhost-in-names",
 ];
