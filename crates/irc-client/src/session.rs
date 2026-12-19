@@ -9,6 +9,7 @@ use tokio::time::{Instant, MissedTickBehavior};
 use tokio_util::codec::Framed;
 
 use crate::codec::IrcCodec;
+use crate::scram::Scram;
 use crate::transport::{self, Io};
 use crate::{Config, Error, Event};
 
@@ -116,6 +117,23 @@ enum SaslState {
     Done,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mechanism {
+    External,
+    ScramSha256,
+    Plain,
+}
+
+impl Mechanism {
+    fn name(self) -> &'static str {
+        match self {
+            Mechanism::External => "EXTERNAL",
+            Mechanism::ScramSha256 => "SCRAM-SHA-256",
+            Mechanism::Plain => "PLAIN",
+        }
+    }
+}
+
 struct Session {
     config: Config,
     events: mpsc::UnboundedSender<Event>,
@@ -125,6 +143,11 @@ struct Session {
     /// True until we send `CAP END` (or the server registers us without CAP).
     negotiating: bool,
     sasl: SaslState,
+    /// Mechanisms still to try, best first; the head is the one in progress.
+    mechanisms: Vec<Mechanism>,
+    scram: Option<Scram>,
+    /// Base64 `AUTHENTICATE` chunks received so far (400-byte pieces).
+    sasl_in: String,
     account: Option<String>,
     registered: bool,
     isupport: ISupport,
@@ -133,6 +156,22 @@ struct Session {
     server_error: Option<String>,
     /// Set when an STS policy tells us to reconnect with TLS.
     sts_upgrade: Option<u16>,
+}
+
+/// Sends a SASL payload as base64 in 400-byte chunks; an empty payload or a
+/// final exact multiple is followed by "+".
+fn send_authenticate(payload: &[u8], out: &mut Vec<Message>) {
+    let encoded = base64::engine::general_purpose::STANDARD.encode(payload);
+    let mut rest = encoded.as_str();
+    while rest.len() >= SASL_CHUNK {
+        let (chunk, r) = rest.split_at(SASL_CHUNK);
+        out.push(Message::new("AUTHENTICATE", [chunk]));
+        rest = r;
+    }
+    out.push(Message::new(
+        "AUTHENTICATE",
+        [if rest.is_empty() { "+" } else { rest }],
+    ));
 }
 
 impl Session {
@@ -145,6 +184,9 @@ impl Session {
             enabled: HashSet::new(),
             negotiating: true,
             sasl: SaslState::Idle,
+            mechanisms: Vec::new(),
+            scram: None,
+            sasl_in: String::new(),
             account: None,
             registered: false,
             isupport: ISupport::default(),
@@ -259,8 +301,8 @@ impl Session {
             }
             "PONG" => return,
             "AUTHENTICATE" => {
-                if msg.param(0) == Some("+") && self.sasl == SaslState::InProgress {
-                    self.send_sasl_plain(out);
+                if self.sasl == SaslState::InProgress {
+                    self.on_authenticate(msg.param(0).unwrap_or("+"), out);
                 }
                 return;
             }
@@ -272,11 +314,22 @@ impl Session {
                 self.sasl = SaslState::Done;
                 self.emit(Event::SaslSucceeded {
                     account: self.account.clone(),
+                    mechanism: self
+                        .mechanisms
+                        .first()
+                        .map_or("SASL", |m| m.name())
+                        .to_owned(),
                 });
                 self.end_cap(out);
             }
             // ERR_NICKLOCKED, ERR_SASLFAIL, ERR_SASLTOOLONG, ERR_SASLABORTED
             "902" | "904" | "905" | "906" if self.sasl == SaslState::InProgress => {
+                // Try the next mechanism (say, PLAIN after EXTERNAL) before giving up.
+                if msg.command == "904" && self.mechanisms.len() > 1 {
+                    self.mechanisms.remove(0);
+                    self.start_mechanism(out);
+                    return;
+                }
                 self.sasl = SaslState::Done;
                 self.emit(Event::SaslFailed {
                     reason: msg.trailing().unwrap_or("SASL failed").to_owned(),
@@ -373,9 +426,14 @@ impl Session {
                     self.emit(Event::CapsDisabled(off));
                 }
                 if self.negotiating && self.sasl == SaslState::Idle {
-                    if sasl_acked && self.config.sasl.is_some() {
+                    self.mechanisms = if sasl_acked {
+                        self.mechanisms_to_try()
+                    } else {
+                        Vec::new()
+                    };
+                    if !self.mechanisms.is_empty() {
                         self.sasl = SaslState::InProgress;
-                        out.push(Message::new("AUTHENTICATE", ["PLAIN"]));
+                        self.start_mechanism(out);
                     } else {
                         self.end_cap(out);
                     }
@@ -421,20 +479,102 @@ impl Session {
             .iter()
             .filter(|n| caps::SUPPORTED.contains(&n.as_str()))
             .filter(|n| !self.enabled.contains(*n))
-            .filter(|n| *n != "sasl" || (allow_sasl && self.can_sasl_plain()))
+            .filter(|n| *n != "sasl" || (allow_sasl && !self.mechanisms_to_try().is_empty()))
             .cloned()
             .collect();
         wanted.sort();
         wanted
     }
 
-    fn can_sasl_plain(&self) -> bool {
-        self.config.sasl.is_some()
-            && match self.available.get("sasl") {
-                Some(Some(mechs)) => mechs.split(',').any(|m| m.eq_ignore_ascii_case("PLAIN")),
-                Some(None) => true, // CAP 301 servers don't list mechanisms
-                None => false,
+    /// The SASL mechanisms we can use with this server, best first.
+    fn mechanisms_to_try(&self) -> Vec<Mechanism> {
+        let offered = match self.available.get("sasl") {
+            Some(Some(list)) => Some(
+                list.split(',')
+                    .map(str::to_ascii_uppercase)
+                    .collect::<Vec<_>>(),
+            ),
+            Some(None) => None, // CAP 301-style: mechanisms not listed
+            None => return Vec::new(),
+        };
+        let offers = |m: Mechanism| {
+            offered
+                .as_ref()
+                .is_none_or(|l| l.iter().any(|o| o == m.name()))
+        };
+        let mut list = Vec::new();
+        if self.config.client_cert.is_some() && self.config.tls && offers(Mechanism::External) {
+            list.push(Mechanism::External);
+        }
+        if self.config.sasl.is_some() {
+            // Without a list we can't know SCRAM is there; PLAIN is the safe guess.
+            if offered.is_some() && offers(Mechanism::ScramSha256) {
+                list.push(Mechanism::ScramSha256);
             }
+            if offers(Mechanism::Plain) {
+                list.push(Mechanism::Plain);
+            }
+        }
+        list
+    }
+
+    fn start_mechanism(&mut self, out: &mut Vec<Message>) {
+        self.scram = None;
+        self.sasl_in.clear();
+        let mech = self.mechanisms[0];
+        tracing::debug!(mechanism = mech.name(), "starting SASL");
+        out.push(Message::new("AUTHENTICATE", [mech.name()]));
+    }
+
+    fn on_authenticate(&mut self, chunk: &str, out: &mut Vec<Message>) {
+        // A 400-byte chunk means more follow; "+" ends an exact multiple or is empty.
+        if chunk != "+" {
+            self.sasl_in.push_str(chunk);
+            if chunk.len() == SASL_CHUNK {
+                return;
+            }
+        }
+        let data = std::mem::take(&mut self.sasl_in);
+        let data = match base64::engine::general_purpose::STANDARD.decode(&data) {
+            Ok(d) => String::from_utf8_lossy(&d).into_owned(),
+            Err(_) => return self.abort_sasl("server sent invalid SASL data", out),
+        };
+        let Some(&mech) = self.mechanisms.first() else {
+            return;
+        };
+        let reply = match (mech, self.config.sasl.as_ref()) {
+            (Mechanism::External, _) => Ok(String::new()),
+            (Mechanism::Plain, Some(sasl)) => {
+                Ok(format!("{0}\0{0}\0{1}", sasl.username, sasl.password.0))
+            }
+            (Mechanism::ScramSha256, Some(sasl)) => match &mut self.scram {
+                None => {
+                    let scram = Scram::new(&sasl.username, &sasl.password.0);
+                    let first = scram.client_first();
+                    self.scram = Some(scram);
+                    Ok(first)
+                }
+                Some(scram) if !scram.has_proof() => scram.client_final(&data),
+                Some(scram) => scram.verify_server_final(&data).map(|()| String::new()),
+            },
+            (_, None) => Err("no SASL credentials".to_owned()),
+        };
+        match reply {
+            Ok(payload) => send_authenticate(payload.as_bytes(), out),
+            Err(e) => self.abort_sasl(&e, out),
+        }
+    }
+
+    fn abort_sasl(&mut self, reason: &str, out: &mut Vec<Message>) {
+        tracing::warn!(reason, "aborting SASL");
+        // No fallback to another mechanism: the server misbehaved. Its 906
+        // reply arrives after we're done and is ignored.
+        out.push(Message::new("AUTHENTICATE", ["*"]));
+        self.sasl = SaslState::Done;
+        self.emit(Event::SaslFailed {
+            reason: reason.to_owned(),
+        });
+        self.end_cap(out);
     }
 
     fn end_cap(&mut self, out: &mut Vec<Message>) {
@@ -442,26 +582,6 @@ impl Session {
             self.negotiating = false;
             out.push(Message::new("CAP", ["END"]));
         }
-    }
-
-    fn send_sasl_plain(&self, out: &mut Vec<Message>) {
-        let Some(sasl) = &self.config.sasl else {
-            out.push(Message::new("AUTHENTICATE", ["*"])); // abort
-            return;
-        };
-        let payload = format!("{0}\0{0}\0{1}", sasl.username, sasl.password.0);
-        let encoded = base64::engine::general_purpose::STANDARD.encode(payload);
-        // Split into 400-byte chunks; a final exact-multiple needs a "+" after it.
-        let mut rest = encoded.as_str();
-        while rest.len() >= SASL_CHUNK {
-            let (chunk, r) = rest.split_at(SASL_CHUNK);
-            out.push(Message::new("AUTHENTICATE", [chunk]));
-            rest = r;
-        }
-        out.push(Message::new(
-            "AUTHENTICATE",
-            [if rest.is_empty() { "+" } else { rest }],
-        ));
     }
 
     /// Without `echo-message`, report our own messages ourselves.

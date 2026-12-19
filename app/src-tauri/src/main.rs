@@ -3,7 +3,12 @@
 
 mod tray;
 
-use chat_core::{Core, CoreEvent, NetworkForm, NetworkId, NetworkInfo, Snapshot, StoredMessage};
+use std::collections::{HashMap, HashSet};
+
+use chat_core::{
+    AppSettings, Core, CoreEvent, NetworkForm, NetworkId, NetworkInfo, Snapshot, Status,
+    StoredMessage,
+};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
 use tauri_plugin_notification::NotificationExt;
 use tokio::sync::broadcast::error::RecvError;
@@ -93,19 +98,139 @@ async fn search(
         .map_err(err)
 }
 
-/// Forwards core events to the UI, and shows a notification for highlights
-/// when the window isn't focused.
+#[tauri::command]
+async fn trust_certificate(
+    core: State<'_, Core>,
+    network: NetworkId,
+    fingerprint: String,
+) -> CmdResult<()> {
+    core.trust_certificate(network, &fingerprint)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn set_watched(
+    core: State<'_, Core>,
+    network: NetworkId,
+    nick: String,
+    watch: bool,
+) -> CmdResult<()> {
+    core.set_watched(network, &nick, watch).map_err(err)
+}
+
+/// App settings plus whether this desktop gave us a tray icon.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AppSettingsView {
+    #[serde(flatten)]
+    settings: AppSettings,
+    tray_available: bool,
+}
+
+#[tauri::command]
+async fn app_settings(
+    core: State<'_, Core>,
+    tray: State<'_, tray::TrayState>,
+) -> CmdResult<AppSettingsView> {
+    Ok(AppSettingsView {
+        settings: core.app_settings(),
+        tray_available: tray.enabled,
+    })
+}
+
+#[tauri::command]
+async fn set_app_settings(
+    app: AppHandle,
+    core: State<'_, Core>,
+    tray: State<'_, tray::TrayState>,
+    settings: AppSettings,
+) -> CmdResult<AppSettingsView> {
+    let turning_on = |new: bool, old: bool| new && !old;
+    let before = core.app_settings();
+    if turning_on(settings.notify_highlights, before.notify_highlights)
+        || turning_on(
+            settings.notify_direct_messages,
+            before.notify_direct_messages,
+        )
+        || turning_on(settings.notify_watched_online, before.notify_watched_online)
+    {
+        use tauri_plugin_notification::PermissionState;
+        if app.notification().permission_state().map_err(err)? != PermissionState::Granted
+            && app.notification().request_permission().map_err(err)? != PermissionState::Granted
+        {
+            return Err("Your desktop refused notifications for ircx. Allow them in its settings and try again.".into());
+        }
+    }
+    Ok(AppSettingsView {
+        settings: core.set_app_settings(settings).map_err(err)?,
+        tray_available: tray.enabled,
+    })
+}
+
+/// Decides which events become desktop notifications.
+#[derive(Default)]
+struct Notifier {
+    /// Watched nicks whose status we've heard since each network connected.
+    /// The first status after connecting is silent; later changes notify.
+    presence_seen: HashMap<NetworkId, HashSet<String>>,
+}
+
+impl Notifier {
+    fn on_event(&mut self, app: &AppHandle, settings: &AppSettings, event: &CoreEvent) {
+        match event {
+            CoreEvent::Status {
+                network,
+                status: Status::Connected { .. },
+            } => {
+                self.presence_seen.remove(network);
+            }
+            CoreEvent::Presence {
+                network,
+                nick,
+                online,
+            } => {
+                let first = self
+                    .presence_seen
+                    .entry(*network)
+                    .or_default()
+                    .insert(chat_core::buffer_key(nick));
+                if !first && *online && settings.notify_watched_online && !quiet(settings) {
+                    show(app, format!("{nick} is online"), String::new());
+                }
+            }
+            CoreEvent::Line(line) if line.highlight => {
+                let query = !line.buffer.starts_with(['#', '&']);
+                let wanted = if query {
+                    settings.notify_direct_messages
+                } else {
+                    settings.notify_highlights
+                };
+                if wanted && !quiet(settings) && !window_focused(app) {
+                    notify(app, line);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Whether quiet hours are on and it's within them, in local time.
+fn quiet(settings: &AppSettings) -> bool {
+    settings.quiet_hours.as_ref().is_some_and(|q| {
+        let now = jiff::Zoned::now();
+        q.contains(&format!("{:02}:{:02}", now.hour(), now.minute()))
+    })
+}
+
+/// Forwards core events to the UI and shows desktop notifications.
 async fn forward_events(app: AppHandle, core: Core) {
     let mut events = core.subscribe();
+    let mut notifier = Notifier::default();
     loop {
         match events.recv().await {
             Ok(event) => {
-                if let CoreEvent::Line(line) = &event
-                    && line.highlight
-                    && !window_focused(&app)
-                {
-                    notify(&app, line);
-                }
+                notifier.on_event(&app, &core.app_settings(), &event);
                 // TODO(phase 2): batch events per animation frame for busy channels.
                 if let Err(e) = app.emit(CORE_EVENT, &event) {
                     tracing::warn!(error = %e, "failed to emit event to UI");
@@ -134,9 +259,43 @@ fn notify(app: &AppHandle, line: &chat_core::Line) {
     if body.chars().count() > 200 {
         body = body.chars().take(200).collect::<String>() + "…";
     }
+    show(app, title, body);
+}
+
+fn show(app: &AppHandle, title: String, body: String) {
     if let Err(e) = app.notification().builder().title(title).body(body).show() {
         tracing::warn!(error = %e, "couldn't show notification");
     }
+}
+
+/// Before it was named ircx, the app used the identifier `dev.ircclient.desktop`.
+/// Move its database (settings and history) into the new data folder once.
+/// Only the database: the new folder may already exist (the webview creates
+/// it), and the core renames `ircclient.db` to `ircx.db` when it opens.
+fn migrate_legacy_data_dir(data_dir: &std::path::Path) {
+    let Some(old) = data_dir.parent().map(|p| p.join("dev.ircclient.desktop")) else {
+        return;
+    };
+    let has_db =
+        |dir: &std::path::Path| dir.join("ircx.db").exists() || dir.join("ircclient.db").exists();
+    if has_db(data_dir) || !old.join("ircclient.db").exists() {
+        return;
+    }
+    if let Err(e) = std::fs::create_dir_all(data_dir) {
+        tracing::warn!(error = %e, "couldn't create the data folder");
+        return;
+    }
+    for suffix in ["", "-wal", "-shm"] {
+        let name = format!("ircclient.db{suffix}");
+        let from = old.join(&name);
+        if from.exists()
+            && let Err(e) = std::fs::rename(&from, data_dir.join(&name))
+        {
+            tracing::warn!(error = %e, file = %from.display(), "couldn't move the old database");
+            return;
+        }
+    }
+    tracing::info!(from = %old.display(), "moved the database from the old app folder");
 }
 
 fn main() {
@@ -151,6 +310,7 @@ fn main() {
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
+            migrate_legacy_data_dir(&data_dir);
             let core = match Core::open(&data_dir) {
                 Ok(core) => core,
                 Err(e) => {
@@ -175,9 +335,10 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            // With a tray icon, closing the window keeps the app running there.
+            // With a tray icon, closing the window can keep the app running there.
             if let WindowEvent::CloseRequested { api, .. } = event
                 && window.state::<tray::TrayState>().enabled
+                && window.state::<Core>().app_settings().close_to_tray
             {
                 api.prevent_close();
                 let _ = window.hide();
@@ -194,6 +355,10 @@ fn main() {
             close_buffer,
             backlog,
             search,
+            trust_certificate,
+            set_watched,
+            app_settings,
+            set_app_settings,
         ])
         .build(tauri::generate_context!())
         .expect("error while building the app");
@@ -205,4 +370,40 @@ fn main() {
             tauri::async_runtime::block_on(core.shutdown());
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn moves_the_old_database_even_if_the_new_folder_exists() {
+        let root = std::env::temp_dir().join(format!("ircx-migrate-{}", std::process::id()));
+        let old = root.join("dev.ircclient.desktop");
+        let new = root.join("io.github.sykk.ircx");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir_all(new.join("WebKitCache")).unwrap(); // the webview got there first
+        std::fs::write(old.join("ircclient.db"), "db").unwrap();
+        std::fs::write(old.join("ircclient.db-wal"), "wal").unwrap();
+
+        migrate_legacy_data_dir(&new);
+        assert_eq!(
+            std::fs::read_to_string(new.join("ircclient.db")).unwrap(),
+            "db"
+        );
+        assert_eq!(
+            std::fs::read_to_string(new.join("ircclient.db-wal")).unwrap(),
+            "wal"
+        );
+        assert!(!old.join("ircclient.db").exists());
+
+        // A database already in the new folder is never replaced.
+        std::fs::write(old.join("ircclient.db"), "older").unwrap();
+        migrate_legacy_data_dir(&new);
+        assert_eq!(
+            std::fs::read_to_string(new.join("ircclient.db")).unwrap(),
+            "db"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

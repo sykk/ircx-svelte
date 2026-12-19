@@ -2,9 +2,9 @@
   import { invoke } from '@tauri-apps/api/core';
   import { onMount, tick } from 'svelte';
   import MessageList from './components/MessageList.svelte';
-  import NetworkDialog from './components/NetworkDialog.svelte';
   import RichText from './components/RichText.svelte';
   import SearchPanel from './components/SearchPanel.svelte';
+  import SettingsOverlay from './components/settings/SettingsOverlay.svelte';
   import { fold, nickColor } from './lib/irc-format.js';
   import {
     app,
@@ -15,17 +15,19 @@
     isChannel,
     localLine,
     networkList,
+    openSettings,
     pendingJoins,
+    presence,
+    prettyFingerprint,
     select,
     selectRelative,
     SERVER_BUFFER,
     sortedBuffers,
   } from './state.svelte.js';
 
-  const COMMANDS = ['away', 'close', 'connect', 'invite', 'join', 'kick', 'me', 'mode', 'msg', 'nick', 'notice', 'part', 'query', 'quit', 'raw', 'topic', 'whois'];
+  const COMMANDS = ['away', 'close', 'connect', 'invite', 'join', 'kick', 'me', 'mode', 'monitor', 'msg', 'nick', 'notice', 'part', 'query', 'quit', 'raw', 'topic', 'whois'];
 
-  /** null, 'new', or a network object being edited */
-  let dialog = $state(null);
+  let trusting = $state(false);
   let showSearch = $state(false);
   let showUsers = $state(true);
   let input = $state('');
@@ -40,7 +42,7 @@
 
   onMount(async () => {
     await init();
-    if (!networkList().length) dialog = 'new';
+    if (!networkList().length) openSettings('networks', { network: null });
   });
 
   // Focus the input when switching buffers.
@@ -178,9 +180,26 @@
     }
   }
 
+  async function trustCertificate(n) {
+    trusting = true;
+    try {
+      await invoke('trust_certificate', { network: n.id, fingerprint: n.untrusted.fingerprint });
+    } catch (e) {
+      localLine(n.id, SERVER_BUFFER, String(e));
+    } finally {
+      trusting = false;
+    }
+  }
+
   function onWindowKeydown(e) {
-    if (dialog) return;
     const mod = e.ctrlKey || e.metaKey;
+    if (mod && e.key === ',') {
+      e.preventDefault();
+      if (app.settings) app.settings = null;
+      else openSettings();
+      return;
+    }
+    if (app.settings) return;
     if (mod && e.key.toLowerCase() === 'f') {
       e.preventDefault();
       showSearch = !showSearch;
@@ -204,10 +223,11 @@
         <button class="icon" title={n.status.state === 'disconnected' ? 'Connect' : 'Disconnect'} onclick={() => toggleConnection(n)}>
           {n.status.state === 'disconnected' ? '▶' : '⏻'}
         </button>
-        <button class="icon" title="Network settings" onclick={() => (dialog = n)}>⚙</button>
+        <button class="icon" title="Network settings" onclick={() => openSettings('networks', { network: n.id })}>⚙</button>
       </div>
       {#if statusText(n)}<div class="net-status">{statusText(n)}</div>{/if}
       {#each sortedBuffers(n) as b (b.key)}
+        {@const online = b.name !== SERVER_BUFFER && !isChannel(b.name) ? presence(n, b.name) : null}
         <div
           class="buffer"
           class:active={app.current?.network === n.id && app.current?.buffer === b.key}
@@ -215,7 +235,9 @@
           class:highlight={b.highlight}
         >
           <button class="buffer-name" onclick={() => select(n.id, b.name)}>
-            <span class="name">{label(b.name)}</span>
+            <span class="name">
+              {#if online !== null}<span class="presence" class:online title={online ? 'Online' : 'Offline'}></span>{/if}{label(b.name)}
+            </span>
             {#if b.unread}<span class="badge">{b.unread > 99 ? '99+' : b.unread}</span>{/if}
           </button>
           {#if b.name !== SERVER_BUFFER}
@@ -224,7 +246,9 @@
         </div>
       {/each}
     {/each}
-    <button class="add" onclick={() => (dialog = 'new')}>+ Add network</button>
+    <button class="add" onclick={() => openSettings('networks', { network: null })}>+ Add network</button>
+    <span class="spacer"></span>
+    <button class="settings-btn" title="Settings (Ctrl+,)" onclick={() => openSettings()}>⚙ Settings</button>
   </nav>
 
   <main>
@@ -240,6 +264,19 @@
           <button class="icon" class:on={showUsers} title="Toggle user list" onclick={() => (showUsers = !showUsers)}>☰</button>
         {/if}
       </header>
+      {#if net.untrusted}
+        <div class="cert-banner" role="alert">
+          <div>
+            <strong>{displayName(net)}'s certificate isn't trusted</strong> ({net.untrusted.reason}).
+            Trust it only if you expected this, for example on your own server. SHA-256 fingerprint:
+            <code>{prettyFingerprint(net.untrusted.fingerprint)}</code>
+          </div>
+          <div class="cert-actions">
+            <button class="btn primary" disabled={trusting} onclick={() => trustCertificate(net)}>Trust and connect</button>
+            <button class="btn secondary" onclick={() => (net.untrusted = null)}>Not now</button>
+          </div>
+        </div>
+      {/if}
       {#key `${net.id}/${buf.key}`}
         <MessageList networkId={net.id} buffer={buf} onnick={insertNick} />
       {/key}
@@ -260,7 +297,7 @@
     {:else if app.ready}
       <div class="empty">
         <p>Add a network to start chatting.</p>
-        <button class="primary" onclick={() => (dialog = 'new')}>Add a network</button>
+        <button class="primary" onclick={() => openSettings('networks', { network: null })}>Add a network</button>
       </div>
     {/if}
   </main>
@@ -285,8 +322,8 @@
   {/if}
 </div>
 
-{#if dialog}
-  <NetworkDialog network={dialog === 'new' ? null : dialog} onclose={() => (dialog = null)} />
+{#if app.settings}
+  <SettingsOverlay />
 {/if}
 
 <style>
@@ -433,6 +470,57 @@
     padding: 6px;
     color: var(--fg-muted);
     cursor: pointer;
+  }
+  .spacer {
+    flex: 1;
+    min-height: 12px;
+  }
+  .settings-btn {
+    background: none;
+    border: 0;
+    border-radius: var(--radius);
+    padding: 6px 8px;
+    color: var(--fg-muted);
+    text-align: left;
+    cursor: pointer;
+  }
+  .settings-btn:hover {
+    background: var(--bg-hover);
+    color: var(--fg);
+  }
+  .presence {
+    display: inline-block;
+    width: 7px;
+    height: 7px;
+    margin-right: 6px;
+    border-radius: 50%;
+    border: 1.5px solid var(--fg-faint);
+    vertical-align: 1px;
+  }
+  .presence.online {
+    background: var(--ok);
+    border-color: var(--ok);
+  }
+  .cert-banner {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    margin: 10px 16px 0;
+    padding: 10px 12px;
+    border: 1px solid var(--warn);
+    border-radius: var(--radius);
+    background: var(--bg-elevated);
+    font-size: 13px;
+  }
+  .cert-banner code {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    overflow-wrap: anywhere;
+  }
+  .cert-actions {
+    display: flex;
+    gap: 8px;
+    flex-shrink: 0;
   }
   .add:hover {
     color: var(--fg);

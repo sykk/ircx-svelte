@@ -22,6 +22,7 @@ webpki-roots = "1"
 futures = "0.3"
 bytes = "1"
 base64 = "0.22"
+ring = "0.17"
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

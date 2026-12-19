@@ -23,12 +23,12 @@ use irc_client::proto::casemap::CaseMapping;
 use irc_client::proto::{Message, format, split};
 use irc_client::{Client, Config, Event, Sasl};
 use serde::Serialize;
-pub use settings::{NetworkForm, NetworkInfo, NetworkSettings};
+pub use settings::{AppSettings, NetworkForm, NetworkInfo, NetworkSettings, QuietHours};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 use crate::input::Action;
-use crate::network::{NetworkState, server_line};
+use crate::network::{NetworkState, contains_word, monitor_commands, server_line};
 use crate::secrets::{KeyringSecrets, MemorySecrets, Secrets, sasl_key, server_key};
 
 #[derive(Debug, thiserror::Error)]
@@ -90,6 +90,8 @@ pub struct NetworkSnapshot {
     /// The name the server reported (NETWORK=), if any.
     pub server_name: Option<String>,
     pub joined: Vec<String>,
+    /// Watched nicks currently online (MONITOR).
+    pub online: Vec<String>,
 }
 
 struct Net {
@@ -98,6 +100,8 @@ struct Net {
     nick: Option<String>,
     server_name: Option<String>,
     joined: Vec<String>,
+    /// Watched nicks known to be online on the current connection.
+    online: Vec<String>,
     client: Option<Client>,
     /// Set while a connection task runs; cancelling stops reconnects.
     cancel: Option<CancellationToken>,
@@ -113,6 +117,7 @@ struct Inner {
     store: Store,
     secrets: Arc<dyn Secrets>,
     networks: Mutex<HashMap<NetworkId, Net>>,
+    app: Mutex<AppSettings>,
 }
 
 impl Core {
@@ -121,8 +126,13 @@ impl Core {
         std::fs::create_dir_all(data_dir).map_err(|e| {
             CoreError::Internal(format!("can't create {}: {e}", data_dir.display()))
         })?;
-        let store = Store::open(&data_dir.join("ircclient.db"))?;
-        Self::with(store, Arc::new(KeyringSecrets::new("ircclient")))
+        let db = data_dir.join("ircx.db");
+        migrate_legacy_db(data_dir, &db);
+        let store = Store::open(&db)?;
+        Self::with(
+            store,
+            Arc::new(KeyringSecrets::new("ircx").with_legacy_service("ircclient")),
+        )
     }
 
     /// A core with nothing saved to disk, for tests and the CLI.
@@ -143,6 +153,13 @@ impl Core {
                 }
             }
         }
+        let app = match store.setting(APP_SETTINGS_KEY)? {
+            Some(json) => serde_json::from_str::<AppSettings>(&json).unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "unreadable app settings; using defaults");
+                AppSettings::default()
+            }),
+            None => AppSettings::default(),
+        };
         let (events, _) = broadcast::channel(EVENT_BUFFER);
         Ok(Self {
             inner: Arc::new(Inner {
@@ -150,8 +167,55 @@ impl Core {
                 store,
                 secrets,
                 networks: Mutex::new(networks),
+                app: Mutex::new(app),
             }),
         })
+    }
+
+    pub fn app_settings(&self) -> AppSettings {
+        self.inner.app.lock().unwrap().clone()
+    }
+
+    /// Saves app-wide settings and returns them as stored (cleaned up).
+    pub fn set_app_settings(&self, settings: AppSettings) -> Result<AppSettings> {
+        let settings = settings.normalized();
+        let json =
+            serde_json::to_string(&settings).map_err(|e| CoreError::Internal(e.to_string()))?;
+        self.inner.store.set_setting(APP_SETTINGS_KEY, &json)?;
+        *self.inner.app.lock().unwrap() = settings.clone();
+        Ok(settings)
+    }
+
+    /// Starts or stops watching `nick` with MONITOR on this network.
+    pub fn set_watched(&self, id: NetworkId, nick: &str, watch: bool) -> Result<()> {
+        let nick = nick.trim();
+        if nick.is_empty() || nick.contains([' ', ',']) {
+            return Err(CoreError::Invalid("That isn't a nickname".into()));
+        }
+        let key = buffer_key(nick);
+        let (old, new, client) = self.with_net(id, |n| {
+            let old = n.settings.monitor.clone();
+            n.settings.monitor.retain(|m| buffer_key(m) != key);
+            if watch {
+                n.settings.monitor.push(nick.to_owned());
+            } else {
+                n.online.retain(|o| buffer_key(o) != key);
+            }
+            (old, n.settings.monitor.clone(), n.client.clone())
+        })?;
+        self.save_settings(id)?;
+        if let Some(client) = client {
+            self.send_monitor_changes(&client, &old, &new);
+        }
+        if !watch && old.iter().any(|m| buffer_key(m) == key) {
+            self.emit(CoreEvent::Presence {
+                network: id,
+                nick: nick.to_owned(),
+                online: false,
+            });
+        }
+        self.emit_network_updated(id);
+        Ok(())
     }
 
     /// Receives every event from now on.
@@ -232,12 +296,13 @@ impl Core {
         let mut networks = Vec::new();
         for id in ids {
             let info = self.info(id).await?;
-            let (status, nick, server_name, joined) = self.with_net(id, |n| {
+            let (status, nick, server_name, joined, online) = self.with_net(id, |n| {
                 (
                     n.status.clone(),
                     n.nick.clone(),
                     n.server_name.clone(),
                     n.joined.clone(),
+                    n.online.clone(),
                 )
             })?;
             networks.push(NetworkSnapshot {
@@ -246,6 +311,7 @@ impl Core {
                 nick,
                 server_name,
                 joined,
+                online,
             });
         }
         let store = self.inner.store.clone();
@@ -280,8 +346,14 @@ impl Core {
     /// it reconnects.
     pub async fn update_network(&self, id: NetworkId, form: NetworkForm) -> Result<NetworkInfo> {
         let settings = validate(form.settings)?;
-        self.with_net(id, |n| n.settings = settings)?;
+        let (old_monitor, client) = self.with_net(id, |n| {
+            let old = std::mem::replace(&mut n.settings, settings.clone()).monitor;
+            (old, n.client.clone())
+        })?;
         self.save_settings(id)?;
+        if let Some(client) = client {
+            self.send_monitor_changes(&client, &old_monitor, &settings.monitor);
+        }
         self.store_secret(id, sasl_key(id), form.sasl_password)
             .await;
         self.store_secret(id, server_key(id), form.server_password)
@@ -307,6 +379,47 @@ impl Core {
             .await;
         self.emit(CoreEvent::NetworkRemoved { network: id });
         Ok(())
+    }
+
+    /// Tells the server about changes to the MONITOR list.
+    fn send_monitor_changes(&self, client: &Client, old: &[String], new: &[String]) {
+        let missing = |a: &[String], b: &[String]| -> Vec<String> {
+            a.iter()
+                .filter(|x| !b.iter().any(|y| buffer_key(x) == buffer_key(y)))
+                .cloned()
+                .collect()
+        };
+        for m in monitor_commands('-', &missing(old, new))
+            .into_iter()
+            .chain(monitor_commands('+', &missing(new, old)))
+        {
+            let _ = client.send(m);
+        }
+    }
+
+    /// Trusts the certificate with this SHA-256 fingerprint for the network
+    /// (even though normal verification rejects it), then connects.
+    pub async fn trust_certificate(&self, id: NetworkId, fingerprint: &str) -> Result<()> {
+        let pin = fingerprint.replace(':', "").to_ascii_lowercase();
+        if pin.len() != 64 || !pin.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(CoreError::Invalid(
+                "That isn't a SHA-256 fingerprint".into(),
+            ));
+        }
+        self.with_net(id, |n| n.settings.tls_pin = Some(pin))?;
+        self.save_settings(id)?;
+        let info = self.info(id).await?;
+        self.emit(CoreEvent::NetworkUpdated { network: info });
+        self.connect(id)
+    }
+
+    fn emit_network_updated(&self, id: NetworkId) {
+        let core = self.clone();
+        tokio::spawn(async move {
+            if let Ok(info) = core.info(id).await {
+                core.emit(CoreEvent::NetworkUpdated { network: info });
+            }
+        });
     }
 
     fn save_settings(&self, id: NetworkId) -> Result<()> {
@@ -409,7 +522,8 @@ impl Core {
             match connected {
                 Ok((client, mut events)) => {
                     let _ = self.with_net(id, |n| n.client = Some(client.clone()));
-                    let mut state = NetworkState::new(id, settings.nick.clone());
+                    let mut state = NetworkState::new(id, settings.nick.clone())
+                        .with_monitor(settings.monitor.clone());
                     while let Some(event) = events.recv().await {
                         match &event {
                             Event::Registered { .. } => attempt = 0,
@@ -424,6 +538,37 @@ impl Core {
                         }
                     }
                     let _ = self.with_net(id, |n| n.client = None);
+                }
+                Err(irc_client::Error::UntrustedCert {
+                    fingerprint,
+                    reason,
+                }) => {
+                    // Retrying won't help; the user has to decide whether to trust it.
+                    let error = format!("The server's certificate isn't trusted ({reason})");
+                    self.process(
+                        id,
+                        server_line(
+                            id,
+                            LineKind::Error,
+                            format!(
+                                "{error}. SHA-256 fingerprint: {}",
+                                pretty_fingerprint(&fingerprint)
+                            ),
+                        ),
+                    );
+                    self.process(
+                        id,
+                        CoreEvent::Status {
+                            network: id,
+                            status: Status::Disconnected { error: Some(error) },
+                        },
+                    );
+                    self.emit(CoreEvent::UntrustedCertificate {
+                        network: id,
+                        fingerprint,
+                        reason,
+                    });
+                    break;
                 }
                 Err(e) => {
                     let error = e.to_string();
@@ -502,6 +647,8 @@ impl Core {
     async fn build_config(&self, id: NetworkId, s: &NetworkSettings) -> Config {
         let mut config = Config::new(s.host.clone(), s.port, s.tls, s.nick.clone());
         config.tls_verify = s.tls_verify;
+        config.tls_pin = s.tls_pin.clone();
+        config.client_cert = s.client_cert.as_ref().map(Into::into);
         config.username = s.username.clone();
         config.realname = s.realname.clone();
         config.channels = s.channels.clone();
@@ -518,12 +665,13 @@ impl Core {
     }
 
     /// Updates bookkeeping for an event, stores lines, and forwards it.
-    fn process(&self, id: NetworkId, event: CoreEvent) {
+    fn process(&self, id: NetworkId, mut event: CoreEvent) {
         let mut settings_changed = false;
-        let _ = self.with_net(id, |n| match &event {
+        let _ = self.with_net(id, |n| match &mut event {
             CoreEvent::Status { status, .. } => {
                 if !matches!(status, Status::Connected { .. }) {
                     n.joined.clear();
+                    n.online.clear();
                 }
                 n.status = status.clone();
             }
@@ -540,6 +688,26 @@ impl Core {
                     settings_changed = true;
                 }
             }
+            CoreEvent::Presence { nick, online, .. } => {
+                let key = buffer_key(nick);
+                n.online.retain(|o| buffer_key(o) != key);
+                if *online {
+                    n.online.push(nick.clone());
+                }
+            }
+            CoreEvent::Line(line)
+                if line.kind.is_chat()
+                    && !line.own
+                    && !line.highlight
+                    && line.nick.is_some()
+                    && line.buffer != SERVER_BUFFER =>
+            {
+                let app = self.inner.app.lock().unwrap();
+                line.highlight = app
+                    .highlight_words
+                    .iter()
+                    .any(|w| contains_word(&line.text, w));
+            }
             CoreEvent::Parted { channel, .. } => {
                 let key = buffer_key(channel);
                 n.joined.retain(|c| buffer_key(c) != key);
@@ -549,6 +717,23 @@ impl Core {
             }
             _ => {}
         });
+        if let CoreEvent::Line(line) = &mut event
+            && line.highlight
+            && let Some(nick) = &line.nick
+        {
+            let key = buffer_key(nick);
+            if self
+                .inner
+                .app
+                .lock()
+                .unwrap()
+                .hushed_nicks
+                .iter()
+                .any(|h| buffer_key(h) == key)
+            {
+                line.highlight = false;
+            }
+        }
         if settings_changed && let Err(e) = self.save_settings(id) {
             tracing::warn!(error = %e, "couldn't save channel list");
         }
@@ -585,6 +770,43 @@ impl Core {
             Action::Connect => return self.connect(id),
             Action::Quit(reason) => return self.disconnect(id, reason.as_deref()),
             Action::Close => return self.close_buffer(id, buffer),
+            Action::MonitorList => {
+                let (list, online) =
+                    self.with_net(id, |n| (n.settings.monitor.clone(), n.online.clone()))?;
+                let text = if list.is_empty() {
+                    "You aren't watching anyone. Use /monitor +nick to get told when they come online.".to_owned()
+                } else {
+                    let shown: Vec<String> = list
+                        .iter()
+                        .map(|m| {
+                            let on = online.iter().any(|o| buffer_key(o) == buffer_key(m));
+                            format!("{m} ({})", if on { "online" } else { "offline or unknown" })
+                        })
+                        .collect();
+                    format!("Watching: {}", shown.join(", "))
+                };
+                self.emit(server_line(id, LineKind::Server, text));
+                return Ok(());
+            }
+            Action::Monitor { add, nicks } => {
+                for nick in &nicks {
+                    self.set_watched(id, nick, add)?;
+                }
+                self.emit(server_line(
+                    id,
+                    LineKind::Server,
+                    format!(
+                        "{} {}",
+                        if add {
+                            "Now watching"
+                        } else {
+                            "Stopped watching"
+                        },
+                        nicks.join(", ")
+                    ),
+                ));
+                return Ok(());
+            }
             _ => {}
         }
         let (client, nick) = self.with_net(id, |n| {
@@ -660,7 +882,11 @@ impl Core {
                 let line = format!("{} {args}", command.to_ascii_uppercase());
                 send(Message::parse(&line).map_err(|e| CoreError::BadRaw(e.to_string()))?)?;
             }
-            Action::Connect | Action::Quit(_) | Action::Close => unreachable!("handled above"),
+            Action::Connect
+            | Action::Quit(_)
+            | Action::Close
+            | Action::Monitor { .. }
+            | Action::MonitorList => unreachable!("handled above"),
         }
         Ok(())
     }
@@ -736,11 +962,39 @@ impl Net {
             nick: None,
             server_name: None,
             joined: Vec::new(),
+            online: Vec::new(),
             client: None,
             cancel: None,
         }
     }
 }
+
+/// The app was called "ircclient" before it was named ircx; keep its history.
+fn migrate_legacy_db(data_dir: &Path, db: &Path) {
+    let old = data_dir.join("ircclient.db");
+    if db.exists() || !old.exists() {
+        return;
+    }
+    for suffix in ["", "-wal", "-shm"] {
+        let from = data_dir.join(format!("ircclient.db{suffix}"));
+        if from.exists()
+            && let Err(e) = std::fs::rename(&from, data_dir.join(format!("ircx.db{suffix}")))
+        {
+            tracing::warn!(error = %e, "couldn't move old database");
+        }
+    }
+}
+
+/// `ab:cd:…` uppercase, the way browsers show fingerprints.
+fn pretty_fingerprint(hex: &str) -> String {
+    hex.as_bytes()
+        .chunks(2)
+        .map(|c| String::from_utf8_lossy(c).to_ascii_uppercase())
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+const APP_SETTINGS_KEY: &str = "app";
 
 fn validate(settings: NetworkSettings) -> Result<NetworkSettings> {
     let s = settings.normalized();

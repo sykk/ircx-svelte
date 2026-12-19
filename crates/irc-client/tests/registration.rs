@@ -107,7 +107,10 @@ async fn cap_negotiation_with_sasl_plain() {
     assert_eq!(server.expect("PONG").await.params, ["tok"]);
 
     match next_event(&mut events, |e| matches!(e, Event::SaslSucceeded { .. })).await {
-        Event::SaslSucceeded { account } => assert_eq!(account.as_deref(), Some("alice")),
+        Event::SaslSucceeded { account, mechanism } => {
+            assert_eq!(account.as_deref(), Some("alice"));
+            assert_eq!(mechanism, "PLAIN");
+        }
         _ => unreachable!(),
     }
     next_event(

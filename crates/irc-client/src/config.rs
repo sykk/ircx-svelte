@@ -8,10 +8,18 @@ pub struct Config {
     pub host: String,
     pub port: u16,
     pub tls: bool,
-    /// Verify the server's TLS certificate. Turn off only for servers with
-    /// self-signed certificates you trust (certificate pinning comes later).
+    /// Verify the server's TLS certificate. Prefer `tls_pin` for self-signed
+    /// servers; turning this off accepts any certificate.
     #[serde(default = "yes")]
     pub tls_verify: bool,
+    /// SHA-256 of a certificate the user chose to trust even though normal
+    /// verification rejects it (lowercase hex, no separators).
+    #[serde(default)]
+    pub tls_pin: Option<String>,
+    /// A PEM file holding a client certificate and its private key, sent
+    /// during the TLS handshake (CertFP) and used for SASL EXTERNAL.
+    #[serde(default)]
+    pub client_cert: Option<std::path::PathBuf>,
     pub nick: String,
     /// Defaults to the nick.
     #[serde(default)]
@@ -36,6 +44,8 @@ impl Config {
             port,
             tls,
             tls_verify: true,
+            tls_pin: None,
+            client_cert: None,
             nick: nick.into(),
             username: None,
             realname: None,
@@ -58,7 +68,8 @@ fn yes() -> bool {
     true
 }
 
-/// SASL credentials. Only PLAIN for now.
+/// SASL credentials, used with SCRAM-SHA-256 when the server offers it,
+/// otherwise PLAIN.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Sasl {
     pub username: String,

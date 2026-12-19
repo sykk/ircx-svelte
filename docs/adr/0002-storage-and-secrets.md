@@ -17,6 +17,10 @@ Date: 2026-12-18 · Status: accepted
   scroll up, always asking for messages older than the oldest one shown, so live and stored
   lines never duplicate.
 
+- **App-wide settings** (highlight words, hushed nicks, notification choices, quiet hours,
+  close-to-tray) live as one JSON value in an `app_settings` table (schema v2). Highlight
+  words apply on every network, as in ircx-old.
+
 ## Consequences
 
 - Removing a network deletes its history (foreign-key cascade, FTS kept in sync by triggers).

@@ -38,6 +38,8 @@ impl Secrets for MemorySecrets {
 /// can be told the password won't be remembered.
 pub struct KeyringSecrets {
     service: String,
+    /// An older service name to move passwords from (the app was renamed).
+    legacy_service: Option<String>,
     fallback: MemorySecrets,
 }
 
@@ -45,8 +47,29 @@ impl KeyringSecrets {
     pub fn new(service: impl Into<String>) -> Self {
         Self {
             service: service.into(),
+            legacy_service: None,
             fallback: MemorySecrets::default(),
         }
+    }
+
+    /// Passwords not found under the current service name are looked up
+    /// under this one, and moved over when found.
+    pub fn with_legacy_service(mut self, service: impl Into<String>) -> Self {
+        self.legacy_service = Some(service.into());
+        self
+    }
+
+    fn take_legacy(&self, key: &str) -> Option<String> {
+        let entry = keyring::Entry::new(self.legacy_service.as_deref()?, key).ok()?;
+        let value = entry.get_password().ok()?;
+        if self
+            .entry(key)
+            .and_then(|e| e.set_password(&value).map_err(|e| e.to_string()))
+            .is_ok()
+        {
+            let _ = entry.delete_credential();
+        }
+        Some(value)
     }
 
     fn entry(&self, key: &str) -> Result<keyring::Entry, String> {
@@ -61,7 +84,7 @@ impl Secrets for KeyringSecrets {
         }
         match self.entry(key)?.get_password() {
             Ok(v) => Ok(Some(v)),
-            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(keyring::Error::NoEntry) => Ok(self.take_legacy(key)),
             Err(e) => Err(e.to_string()),
         }
     }

@@ -13,12 +13,18 @@ pub struct NetworkSettings {
     pub tls: bool,
     #[serde(default = "yes")]
     pub tls_verify: bool,
+    /// SHA-256 (hex) of a certificate the user chose to trust.
+    #[serde(default)]
+    pub tls_pin: Option<String>,
+    /// PEM file with a client certificate and key (CertFP, SASL EXTERNAL).
+    #[serde(default)]
+    pub client_cert: Option<String>,
     pub nick: String,
     #[serde(default)]
     pub username: Option<String>,
     #[serde(default)]
     pub realname: Option<String>,
-    /// SASL PLAIN account name. The password lives in the keyring.
+    /// SASL account name (SCRAM-SHA-256 or PLAIN). The password lives in the keyring.
     #[serde(default)]
     pub sasl_username: Option<String>,
     #[serde(default = "yes")]
@@ -26,6 +32,9 @@ pub struct NetworkSettings {
     /// Channels to join on connect. Kept up to date as you join and part.
     #[serde(default)]
     pub channels: Vec<String>,
+    /// Nicks to watch with MONITOR (online/offline notices).
+    #[serde(default)]
+    pub monitor: Vec<String>,
 }
 
 fn yes() -> bool {
@@ -40,12 +49,15 @@ impl NetworkSettings {
             port,
             tls,
             tls_verify: true,
+            tls_pin: None,
+            client_cert: None,
             nick: nick.into(),
             username: None,
             realname: None,
             sasl_username: None,
             autoconnect: true,
             channels: Vec::new(),
+            monitor: Vec::new(),
         }
     }
 
@@ -58,12 +70,90 @@ impl NetworkSettings {
         self.username = clean(self.username);
         self.realname = clean(self.realname);
         self.sasl_username = clean(self.sasl_username);
-        self.channels = self
-            .channels
-            .into_iter()
-            .map(|c| c.trim().to_owned())
-            .filter(|c| !c.is_empty())
-            .collect();
+        self.tls_pin = clean(self.tls_pin).map(|p| p.replace(':', "").to_ascii_lowercase());
+        self.client_cert = clean(self.client_cert);
+        self.channels = clean_list(self.channels);
+        self.monitor = clean_list(self.monitor);
+        self
+    }
+}
+
+/// Trims items and drops empty ones and case-insensitive duplicates.
+fn clean_list(v: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for item in v.into_iter().map(|c| c.trim().to_owned()) {
+        if !item.is_empty() && !out.iter().any(|o| o.eq_ignore_ascii_case(&item)) {
+            out.push(item);
+        }
+    }
+    out
+}
+
+/// App-wide settings (the Notifications page).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AppSettings {
+    /// Words that highlight a message on every network, besides your nick.
+    pub highlight_words: Vec<String>,
+    /// Nicks whose messages never highlight (they're still shown).
+    pub hushed_nicks: Vec<String>,
+    pub notify_highlights: bool,
+    pub notify_direct_messages: bool,
+    pub notify_watched_online: bool,
+    /// Local times ("22:00") between which no notifications are shown.
+    pub quiet_hours: Option<QuietHours>,
+    /// With a tray icon, closing the window keeps ircx running there.
+    pub close_to_tray: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            highlight_words: Vec::new(),
+            hushed_nicks: Vec::new(),
+            notify_highlights: true,
+            notify_direct_messages: true,
+            notify_watched_online: true,
+            quiet_hours: None,
+            close_to_tray: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuietHours {
+    pub start: String,
+    pub end: String,
+}
+
+impl QuietHours {
+    /// Whether `now` ("HH:MM") falls in the range, which may wrap midnight.
+    pub fn contains(&self, now: &str) -> bool {
+        let (s, e) = (self.start.as_str(), self.end.as_str());
+        if s <= e {
+            s <= now && now < e
+        } else {
+            now >= s || now < e
+        }
+    }
+}
+
+impl AppSettings {
+    pub(crate) fn normalized(mut self) -> Self {
+        self.highlight_words = clean_list(self.highlight_words);
+        self.hushed_nicks = clean_list(self.hushed_nicks);
+        let hhmm = |t: &str| {
+            let b = t.as_bytes();
+            b.len() == 5
+                && b[2] == b':'
+                && t[..2].parse::<u8>().is_ok_and(|h| h < 24)
+                && t[3..].parse::<u8>().is_ok_and(|m| m < 60)
+        };
+        if let Some(q) = &self.quiet_hours
+            && (!hhmm(&q.start) || !hhmm(&q.end))
+        {
+            self.quiet_hours = None;
+        }
         self
     }
 }
@@ -88,4 +178,39 @@ pub struct NetworkInfo {
     pub settings: NetworkSettings,
     pub has_sasl_password: bool,
     pub has_server_password: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quiet_hours_wrap_midnight() {
+        let night = QuietHours {
+            start: "22:00".into(),
+            end: "07:00".into(),
+        };
+        assert!(night.contains("23:30") && night.contains("03:00") && !night.contains("12:00"));
+        assert!(!night.contains("07:00"));
+        let lunch = QuietHours {
+            start: "12:00".into(),
+            end: "13:00".into(),
+        };
+        assert!(lunch.contains("12:30") && !lunch.contains("13:30"));
+    }
+
+    #[test]
+    fn app_settings_normalize() {
+        let s = AppSettings {
+            highlight_words: vec![" deploy ".into(), "Deploy".into(), "".into()],
+            quiet_hours: Some(QuietHours {
+                start: "25:00".into(),
+                end: "07:00".into(),
+            }),
+            ..Default::default()
+        }
+        .normalized();
+        assert_eq!(s.highlight_words, ["deploy"]);
+        assert_eq!(s.quiet_hours, None);
+    }
 }

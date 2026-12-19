@@ -4,7 +4,7 @@
 #   scripts/ergo.sh stop   remove it
 # Plaintext on 127.0.0.1:6667, TLS (self-signed) on 127.0.0.1:6697.
 set -euo pipefail
-NAME=ircclient-ergo
+NAME=ircx-ergo
 IMAGE=ghcr.io/ergochat/ergo:stable
 
 if [[ "${1:-}" == "stop" ]]; then
@@ -12,6 +12,6 @@ if [[ "${1:-}" == "stop" ]]; then
   exit 0
 fi
 
-docker rm -f "$NAME" >/dev/null 2>&1 || true
+docker rm -f "$NAME" ircclient-ergo >/dev/null 2>&1 || true
 docker run -d --name "$NAME" -p 127.0.0.1:6667:6667 -p 127.0.0.1:6697:6697 "$IMAGE" >/dev/null
 echo "Ergo running on 127.0.0.1:6667 (container: $NAME)"
