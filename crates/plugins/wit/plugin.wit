@@ -1,0 +1,106 @@
+// The interface between ircx and its plugins. A plugin is a WebAssembly
+// component targeting the `plugin` world below (for Rust: wit-bindgen and
+// the wasm32-wasip2 target; see docs/plugins).
+//
+// Versioned: anything that breaks plugins bumps the version, and ircx says
+// which versions it can load.
+package ircx:plugin@0.1.0;
+
+interface types {
+  /// A saved network, as ircx numbers them.
+  type network-id = s64;
+
+  enum message-kind {
+    message,
+    notice,
+    action,
+  }
+
+  /// A chat message in a channel or private conversation.
+  record message {
+    network: network-id,
+    /// The channel, or the other person's nick in a private conversation.
+    buffer: string,
+    kind: message-kind,
+    nick: string,
+    /// With IRC formatting codes kept.
+    text: string,
+    /// Sent by you (from ircx, another client, or a plugin).
+    %own: bool,
+    /// Mentions you, or a private message to you.
+    highlight: bool,
+    /// Milliseconds since the Unix epoch.
+    time: s64,
+  }
+
+  /// Where a /command was typed.
+  record context {
+    network: network-id,
+    /// The channel or private conversation, or "*server*".
+    buffer: string,
+  }
+
+  /// What to do with a message you're sending.
+  variant outgoing {
+    /// Send it as it is.
+    keep,
+    /// Send this text instead.
+    replace(string),
+    /// Don't send it.
+    drop,
+  }
+
+  enum log-level {
+    debug,
+    info,
+    warn,
+    error,
+  }
+}
+
+/// What ircx offers plugins. Calls that need a permission the user didn't
+/// grant return an error saying which.
+interface host {
+  use types.{network-id, log-level};
+
+  /// Writes to ircx's log (and to the plugin's row in Settings → Plugins
+  /// for warnings and errors).
+  log: func(level: log-level, text: string);
+
+  /// Shows a line only you see, in a channel or conversation ("*server*"
+  /// for the network's server buffer). No permission needed.
+  show: func(network: network-id, buffer: string, text: string);
+
+  /// Sends a message (permission "messages:send").
+  send-message: func(network: network-id, target: string, text: string) -> result<_, string>;
+
+  /// Sends a notice (permission "messages:send").
+  send-notice: func(network: network-id, target: string, text: string) -> result<_, string>;
+
+  /// Sends a raw IRC line, e.g. "MODE #chan +o alice" (permission "irc:raw").
+  send-raw: func(network: network-id, line: string) -> result<_, string>;
+
+  /// The plugin's own saved data (permission "storage"). Keys up to 200
+  /// bytes, values up to 64 KiB.
+  storage-get: func(key: string) -> result<option<string>, string>;
+  storage-set: func(key: string, value: option<string>) -> result<_, string>;
+}
+
+world plugin {
+  use types.{message, context, outgoing};
+  import host;
+
+  /// Called once when the plugin is turned on.
+  export init: func() -> result<_, string>;
+
+  /// A message arrived or was sent (permission "messages:read").
+  export on-message: func(message: message);
+
+  /// One of the plugin's /commands (declared in plugin.json) was typed.
+  /// `args` is everything after the command name. An error is shown to the
+  /// user.
+  export on-command: func(context: context, name: string, args: string) -> result<_, string>;
+
+  /// You're sending `text` to `target` (permission "messages:transform").
+  export on-outgoing: func(context: context, target: string, text: string) -> outgoing;
+}

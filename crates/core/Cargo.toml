@@ -12,6 +12,7 @@ name = "chat_core"
 [dependencies]
 irc-client.workspace = true
 chat-store.workspace = true
+chat-plugins.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
@@ -28,5 +29,6 @@ keyring = { version = "3", features = ["apple-native"] }
 keyring = { version = "3", features = ["windows-native"] }
 
 [dev-dependencies]
+tempfile = "3"
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
 tracing-subscriber.workspace = true

@@ -9,15 +9,17 @@ mod bouncer;
 pub mod events;
 pub mod input;
 mod network;
+mod plugins;
 pub mod secrets;
 pub mod settings;
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+pub use chat_plugins::{CommandSpec, Manifest, Permission, PluginInfo, Status as PluginStatus};
 pub use chat_store::{BufferInfo, StoredMessage};
 use chat_store::{NewMessage, NewReaction, Store, StoreError};
 pub use events::{
@@ -56,6 +58,9 @@ pub enum CoreError {
     Invalid(String),
     #[error("{0}")]
     Store(#[from] StoreError),
+    /// A plugin's /command failed; its message.
+    #[error("{0}")]
+    Plugin(String),
     #[error("internal error: {0}")]
     Internal(String),
 }
@@ -192,6 +197,8 @@ struct Inner {
     secrets: Arc<dyn Secrets>,
     networks: Mutex<HashMap<NetworkId, Net>>,
     app: Mutex<AppSettings>,
+    plugins: chat_plugins::PluginHost,
+    plugins_dir: Option<PathBuf>,
 }
 
 impl Core {
@@ -203,9 +210,14 @@ impl Core {
         let db = data_dir.join("ircx.db");
         migrate_legacy_db(data_dir, &db);
         let store = Store::open(&db)?;
-        Self::with(
+        let plugins = data_dir.join("plugins");
+        if let Err(e) = std::fs::create_dir_all(&plugins) {
+            tracing::warn!(error = %e, "couldn't create the plugins folder");
+        }
+        Self::with_plugins(
             store,
             Arc::new(KeyringSecrets::new("ircx").with_legacy_service("ircclient")),
+            Some(plugins),
         )
     }
 
@@ -216,6 +228,15 @@ impl Core {
     }
 
     pub fn with(store: Store, secrets: Arc<dyn Secrets>) -> Result<Self> {
+        Self::with_plugins(store, secrets, None)
+    }
+
+    /// Like [`Core::with`], with plugins from `plugins_dir`.
+    pub fn with_plugins(
+        store: Store,
+        secrets: Arc<dyn Secrets>,
+        plugins_dir: Option<PathBuf>,
+    ) -> Result<Self> {
         let mut networks = HashMap::new();
         for (id, json) in store.networks()? {
             match serde_json::from_str::<NetworkSettings>(&json) {
@@ -235,15 +256,18 @@ impl Core {
             None => AppSettings::default(),
         };
         let (events, _) = broadcast::channel(EVENT_BUFFER);
-        Ok(Self {
-            inner: Arc::new(Inner {
-                events,
-                store,
-                secrets,
-                networks: Mutex::new(networks),
-                app: Mutex::new(app),
-            }),
-        })
+        let (plugins, requests) = plugins::start(&store, plugins_dir.clone());
+        let inner = Arc::new(Inner {
+            events,
+            store,
+            secrets,
+            networks: Mutex::new(networks),
+            app: Mutex::new(app),
+            plugins,
+            plugins_dir,
+        });
+        plugins::serve_requests(Arc::downgrade(&inner), requests);
+        Ok(Self { inner })
     }
 
     pub fn app_settings(&self) -> AppSettings {
@@ -1014,6 +1038,9 @@ impl Core {
                 tracing::error!(error = %e, "couldn't store reaction");
             }
         }
+        if let CoreEvent::Line(line) = &event {
+            self.plugins_see(line);
+        }
         self.emit(event);
     }
 
@@ -1035,6 +1062,20 @@ impl Core {
         reply_to: Option<&str>,
     ) -> Result<()> {
         let action = input::parse(text)?;
+        self.act(id, buffer, action, reply_to, true)
+    }
+
+    /// Carries out typed input in `buffer`. With `plugins`, a /command no
+    /// built-in one handles may be a plugin's, and text you send goes
+    /// through plugins allowed to change it (not for what plugins send).
+    pub(crate) fn act(
+        &self,
+        id: NetworkId,
+        buffer: &str,
+        action: Action,
+        reply_to: Option<&str>,
+        plugins: bool,
+    ) -> Result<()> {
         match action {
             Action::Connect => return self.connect(id),
             Action::Quit(reason) => return self.disconnect(id, reason.as_deref()),
@@ -1076,8 +1117,61 @@ impl Core {
                 ));
                 return Ok(());
             }
+            Action::Unknown {
+                ref command,
+                ref args,
+            } if plugins => {
+                if let Some(result) = self.plugin_command(id, buffer, command, args) {
+                    return result;
+                }
+            }
             _ => {}
         }
+        let action = if plugins {
+            let rewrite = |target: &str, text: String| {
+                if target == SERVER_BUFFER || target.is_empty() {
+                    Some(text)
+                } else {
+                    self.plugins_rewrite(id, buffer, target, text)
+                }
+            };
+            let rewritten = match action {
+                Action::Say(text) => rewrite(buffer, text).map(Action::Say),
+                Action::Me(text) => rewrite(buffer, text).map(Action::Me),
+                Action::Msg { target, text } => {
+                    rewrite(&target, text).map(|text| Action::Msg { target, text })
+                }
+                Action::Query {
+                    target,
+                    text: Some(text),
+                } => rewrite(&target, text).map(|text| Action::Query {
+                    target,
+                    text: Some(text),
+                }),
+                other => Some(other),
+            };
+            match rewritten {
+                Some(action) => action,
+                None => {
+                    self.emit(CoreEvent::Line(Line {
+                        network: id,
+                        buffer: buffer.to_owned(),
+                        time: network::now_ms(),
+                        kind: LineKind::Server,
+                        nick: None,
+                        text: "Not sent: a plugin stopped this message.".into(),
+                        own: false,
+                        highlight: false,
+                        msgid: None,
+                        reply_to: None,
+                        history: false,
+                    }));
+                    return Ok(());
+                }
+            }
+        } else {
+            action
+        };
         let (client, nick, replies, multiline) = self.with_net(id, |n| {
             (
                 n.client.clone(),

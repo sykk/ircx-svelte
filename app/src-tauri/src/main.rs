@@ -67,8 +67,11 @@ async fn send_input(
     text: String,
     reply_to: Option<String>,
 ) -> CmdResult<()> {
-    core.input_reply(network, &buffer, &text, reply_to.as_deref())
-        .map_err(err)
+    // Plugins may handle it (their /commands, or rewriting what you send).
+    blocking(&core, move |c| {
+        c.input_reply(network, &buffer, &text, reply_to.as_deref())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -239,6 +242,61 @@ async fn install_theme(app: AppHandle, source: String) -> CmdResult<String> {
 async fn open_themes_folder(app: AppHandle) -> CmdResult<()> {
     use tauri_plugin_opener::OpenerExt;
     let dir = themes::directory(&app)?;
+    app.opener()
+        .open_path(dir.to_string_lossy(), None::<&str>)
+        .map_err(|e| format!("Couldn't open {}: {e}", dir.display()))
+}
+
+/// Runs a core call that waits for the plugins' thread (starting a plugin
+/// compiles it) off the async runtime.
+async fn blocking<T: Send + 'static>(
+    core: &Core,
+    f: impl FnOnce(Core) -> chat_core::Result<T> + Send + 'static,
+) -> CmdResult<T> {
+    let core = core.clone();
+    tauri::async_runtime::spawn_blocking(move || f(core))
+        .await
+        .map_err(err)?
+        .map_err(err)
+}
+
+/// The installed plugins.
+#[tauri::command]
+async fn plugins(core: State<'_, Core>) -> CmdResult<Vec<chat_core::PluginInfo>> {
+    blocking(&core, |c| Ok(c.plugins())).await
+}
+
+/// Turns a plugin on (granting what it asks for) or off.
+#[tauri::command]
+async fn set_plugin(
+    core: State<'_, Core>,
+    id: String,
+    on: bool,
+) -> CmdResult<chat_core::PluginInfo> {
+    blocking(&core, move |c| c.set_plugin(&id, on)).await
+}
+
+#[tauri::command]
+async fn install_plugin(core: State<'_, Core>, source: String) -> CmdResult<chat_core::PluginInfo> {
+    blocking(&core, move |c| {
+        c.install_plugin(std::path::Path::new(&source))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn remove_plugin(core: State<'_, Core>, id: String) -> CmdResult<()> {
+    blocking(&core, move |c| c.remove_plugin(&id)).await
+}
+
+/// Opens the plugins folder in the file manager.
+#[tauri::command]
+async fn open_plugins_folder(app: AppHandle, core: State<'_, Core>) -> CmdResult<()> {
+    use tauri_plugin_opener::OpenerExt;
+    let dir = core
+        .plugins_dir()
+        .ok_or("This ircx has no plugins folder.")?
+        .to_owned();
     app.opener()
         .open_path(dir.to_string_lossy(), None::<&str>)
         .map_err(|e| format!("Couldn't open {}: {e}", dir.display()))
@@ -489,6 +547,11 @@ fn main() {
             themes,
             install_theme,
             open_themes_folder,
+            plugins,
+            set_plugin,
+            install_plugin,
+            remove_plugin,
+            open_plugins_folder,
         ])
         .build(tauri::generate_context!())
         .expect("error while building the app");
