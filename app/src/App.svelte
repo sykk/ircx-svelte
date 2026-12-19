@@ -33,6 +33,17 @@
   let input = $state('');
   let inputEl = $state();
   let confirmLines = $state(0);
+  /** The message being replied to: { network, key, msgid, nick, text }. */
+  let replyTo = $state(null);
+  // A reply belongs to the buffer it was started in.
+  const replying = $derived(
+    replyTo && net && buf && replyTo.network === net.id && replyTo.key === buf.key && net.replies ? replyTo : null,
+  );
+
+  function startReply(line) {
+    replyTo = { network: net.id, key: buf.key, msgid: line.msgid, nick: line.nick, text: line.text };
+    inputEl?.focus();
+  }
   let history = [];
   let historyPos = -1;
   let completion = null;
@@ -89,10 +100,12 @@
     history = history.slice(0, 100);
     historyPos = -1;
     input = '';
+    const parent = text.startsWith('/') && !/^\/me\s/i.test(text) ? null : replying?.msgid;
+    replyTo = null;
     const join = /^\/(?:join|j)\s+(\S+)/i.exec(text);
     if (join) join[1].split(',').forEach((c) => pendingJoins.add(fold(c)));
     try {
-      await invoke('send_input', { network: app.current.network, buffer: buf.name, text });
+      await invoke('send_input', { network: app.current.network, buffer: buf.name, text, replyTo: parent ?? null });
     } catch (e) {
       localLine(app.current.network, buf.name, String(e));
     }
@@ -147,6 +160,9 @@
       send();
     } else if (e.key === 'Escape' && confirmLines) {
       confirmLines = 0;
+    } else if (e.key === 'Escape' && replying) {
+      e.stopPropagation();
+      replyTo = null;
     } else if (e.key === 'ArrowUp' && !input.includes('\n') && historyPos + 1 < history.length) {
       input = history[++historyPos];
       e.preventDefault();
@@ -278,10 +294,16 @@
         </div>
       {/if}
       {#key `${net.id}/${buf.key}`}
-        <MessageList networkId={net.id} buffer={buf} onnick={insertNick} />
+        <MessageList networkId={net.id} buffer={buf} onnick={insertNick} onreply={startReply} />
       {/key}
       {#if confirmLines}
         <div class="confirm">This will send {confirmLines} lines to {buf.name}. Press Enter again to send, or Esc to cancel.</div>
+      {/if}
+      {#if replying}
+        <div class="replying">
+          <span>Replying to <strong>{replying.nick}</strong>: <span class="replying-text">{replying.text}</span></span>
+          <button class="btn secondary" title="Cancel the reply (Esc)" onclick={() => (replyTo = null)}>Cancel</button>
+        </div>
       {/if}
       <form class="input" onsubmit={(e) => { e.preventDefault(); send(); }}>
         <textarea
@@ -553,6 +575,25 @@
   }
   .me {
     color: var(--fg-faint);
+    font-size: 12px;
+  }
+  .replying {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 6px 16px;
+    border-top: 1px solid var(--border);
+    color: var(--fg-muted);
+    font-size: 13px;
+  }
+  .replying > span {
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+  .replying .btn {
+    padding: 2px 10px;
     font-size: 12px;
   }
   .confirm {

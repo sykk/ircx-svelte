@@ -69,6 +69,26 @@ pub enum CoreEvent {
         buffer: String,
         time: i64,
     },
+    /// Someone reacted to a message with an emoji, or took a reaction back.
+    Reaction {
+        network: NetworkId,
+        buffer: String,
+        /// The message reacted to.
+        msgid: String,
+        nick: String,
+        emoji: String,
+        remove: bool,
+        own: bool,
+        time: i64,
+    },
+    /// What the connection supports that the UI offers: replies and
+    /// reactions need client tags (`message-tags`, not denied by
+    /// CLIENTTAGDENY). Sent on registration and when caps change.
+    Features {
+        network: NetworkId,
+        replies: bool,
+        reactions: bool,
+    },
     /// Show this buffer (e.g. after `/query nick`).
     BufferOpened {
         network: NetworkId,
@@ -151,8 +171,11 @@ pub struct Line {
     pub own: bool,
     /// Mentions our nick, or is a private message to us.
     pub highlight: bool,
-    /// The IRCv3 `msgid` tag, for replies/reactions later.
+    /// The IRCv3 `msgid` tag, for replies and reactions.
     pub msgid: Option<String>,
+    /// The msgid of the message this replies to (`+draft/reply`).
+    #[serde(default)]
+    pub reply_to: Option<String>,
     /// Fetched with chat history (sent while we weren't there): shown and
     /// stored, but never notified.
     #[serde(default)]

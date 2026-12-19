@@ -64,8 +64,23 @@ async fn send_input(
     network: NetworkId,
     buffer: String,
     text: String,
+    reply_to: Option<String>,
 ) -> CmdResult<()> {
-    core.input(network, &buffer, &text).map_err(err)
+    core.input_reply(network, &buffer, &text, reply_to.as_deref())
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn react(
+    core: State<'_, Core>,
+    network: NetworkId,
+    buffer: String,
+    msgid: String,
+    emoji: String,
+    remove: bool,
+) -> CmdResult<()> {
+    core.react(network, &buffer, &msgid, &emoji, remove)
+        .map_err(err)
 }
 
 #[tauri::command]
@@ -368,6 +383,7 @@ fn main() {
             search,
             trust_certificate,
             mark_read,
+            react,
             set_watched,
             app_settings,
             set_app_settings,

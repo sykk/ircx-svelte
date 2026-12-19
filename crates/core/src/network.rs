@@ -50,6 +50,8 @@ pub(crate) struct NetworkState {
     chathistory: bool,
     /// True while handling a message from a chat history batch.
     replaying: bool,
+    /// `message-tags` is enabled: client tags (replies, reactions) get through.
+    message_tags: bool,
 }
 
 /// Where to resume a buffer's chat history from.
@@ -85,6 +87,7 @@ impl NetworkState {
             history_asked: HashSet::new(),
             chathistory: false,
             replaying: false,
+            message_tags: false,
         }
     }
 
@@ -227,6 +230,10 @@ impl NetworkState {
                 name,
             }),
             Event::CapsEnabled(caps) => {
+                if caps.iter().any(|c| c == "message-tags") {
+                    self.message_tags = true;
+                    out.push(self.features());
+                }
                 if caps
                     .iter()
                     .any(|c| c == "chathistory" || c == "draft/chathistory")
@@ -239,6 +246,10 @@ impl NetworkState {
                 ));
             }
             Event::CapsDisabled(caps) => {
+                if caps.iter().any(|c| c == "message-tags") {
+                    self.message_tags = false;
+                    out.push(self.features());
+                }
                 if caps
                     .iter()
                     .any(|c| c == "chathistory" || c == "draft/chathistory")
@@ -295,7 +306,7 @@ impl NetworkState {
             .get("batch")
             .and_then(|r| self.batches.get(r))
             .is_some_and(|t| t == "chathistory" || t == "draft/chathistory");
-        let is_chat = msg.command == "PRIVMSG" || msg.command == "NOTICE";
+        let is_chat = matches!(msg.command.as_str(), "PRIVMSG" | "NOTICE" | "TAGMSG");
         if self.replaying && !is_chat {
             return; // only messages are replayed (no event-playback)
         }
@@ -313,6 +324,7 @@ impl NetworkState {
 
         match msg.command.as_str() {
             "PRIVMSG" | "NOTICE" => self.on_privmsg(&msg, &from, out),
+            "TAGMSG" => self.on_tagmsg(&msg, &from, out),
             "JOIN" => {
                 let Some(chan) = p(0) else { return };
                 let key = self.key(chan);
@@ -603,6 +615,7 @@ impl NetworkState {
             // End of MOTD / no MOTD: registration is done.
             "376" | "422" => {
                 self.default_line(&msg, out);
+                out.push(self.features());
                 self.send_monitor(out);
                 for q in std::mem::take(&mut self.queries) {
                     self.request_history(&q);
@@ -691,10 +704,38 @@ impl NetworkState {
         }
     }
 
-    fn on_privmsg(&mut self, msg: &Message, from: &str, out: &mut Vec<CoreEvent>) {
-        let (Some(target), Some(text)) = (msg.param(0), msg.param(1)) else {
-            return;
+    /// Whether a client-only tag (without its `+`) gets through: needs
+    /// `message-tags`, and the server mustn't deny it with CLIENTTAGDENY
+    /// (`*` denies all, `-tag` exempts one).
+    pub(crate) fn client_tag_allowed(&self, tag: &str) -> bool {
+        if !self.message_tags {
+            return false;
+        }
+        let Some(deny) = self.isupport.get("CLIENTTAGDENY") else {
+            return true;
         };
+        let mut allowed = true;
+        for item in deny.split(',').filter(|i| !i.is_empty()) {
+            match item.strip_prefix('-') {
+                Some(t) if t == tag => return true,
+                Some(_) => {}
+                None if item == "*" || item == tag => allowed = false,
+                None => {}
+            }
+        }
+        allowed
+    }
+
+    fn features(&self) -> CoreEvent {
+        CoreEvent::Features {
+            network: self.id,
+            replies: self.client_tag_allowed("draft/reply"),
+            reactions: self.client_tag_allowed("draft/react"),
+        }
+    }
+
+    /// The buffer a PRIVMSG/NOTICE/TAGMSG to `target` from `from` belongs in.
+    fn chat_buffer(&self, msg: &Message, target: &str, from: &str) -> String {
         // A server name has a dot and no user@host; a user has user@host,
         // or (for our own local echo) just a nick.
         let from_user = msg
@@ -704,7 +745,7 @@ impl NetworkState {
         // STATUSMSG targets like "@#chan" (to ops only) belong to the channel.
         let statusmsg = self.isupport.get("STATUSMSG").unwrap_or("@+");
         let channel = target.trim_start_matches(|c| statusmsg.contains(c));
-        let buffer = if self.is_channel(channel) {
+        if self.is_channel(channel) {
             channel.to_owned()
         } else if !from_user || target == "*" || from.is_empty() {
             SERVER_BUFFER.to_owned()
@@ -712,7 +753,50 @@ impl NetworkState {
             target.to_owned()
         } else {
             from.to_owned()
+        }
+    }
+
+    /// TAGMSG carries only tags: here, emoji reactions (`+draft/react`, or
+    /// `+draft/unreact` to take one back) to the message in `+draft/reply`.
+    fn on_tagmsg(&mut self, msg: &Message, from: &str, out: &mut Vec<CoreEvent>) {
+        let Some(target) = msg.param(0) else { return };
+        let Some(parent) = msg.tags.get("+draft/reply").filter(|m| !m.is_empty()) else {
+            return;
         };
+        let (emoji, remove) = match (msg.tags.get("+draft/react"), msg.tags.get("+draft/unreact")) {
+            (Some(e), _) => (e, false),
+            (None, Some(e)) => (e, true),
+            _ => return,
+        };
+        // A reaction is a short emoji (or word), not a message.
+        if emoji.is_empty() || emoji.chars().count() > 32 || from.is_empty() {
+            return;
+        }
+        let buffer = self.chat_buffer(msg, target, from);
+        if buffer == SERVER_BUFFER {
+            return;
+        }
+        out.push(CoreEvent::Reaction {
+            network: self.id,
+            buffer,
+            msgid: parent.to_owned(),
+            nick: from.to_owned(),
+            emoji: emoji.to_owned(),
+            remove,
+            own: self.is_me(from),
+            time: message_time(msg),
+        });
+    }
+
+    fn on_privmsg(&mut self, msg: &Message, from: &str, out: &mut Vec<CoreEvent>) {
+        let (Some(target), Some(text)) = (msg.param(0), msg.param(1)) else {
+            return;
+        };
+        let buffer = self.chat_buffer(msg, target, from);
+        let from_user = msg
+            .source
+            .as_ref()
+            .is_some_and(|s| s.user.is_some() || s.host.is_some() || !s.name.contains('.'));
         let is_notice = msg.command == "NOTICE";
         let mut kind = if is_notice {
             LineKind::Notice
@@ -930,6 +1014,12 @@ impl NetworkState {
                 .get("msgid")
                 .filter(|m| !m.is_empty())
                 .map(str::to_owned),
+            reply_to: kind
+                .is_chat()
+                .then(|| msg.tags.get("+draft/reply"))
+                .flatten()
+                .filter(|m| !m.is_empty())
+                .map(str::to_owned),
             history: self.replaying,
         })
     }
@@ -1029,6 +1119,7 @@ pub(crate) fn server_line(network: NetworkId, kind: LineKind, text: String) -> C
         own: false,
         highlight: false,
         msgid: None,
+        reply_to: None,
         history: false,
     })
 }
@@ -1160,6 +1251,104 @@ mod tests {
         let mut s = NetworkState::new(NetworkId(1), "me".into());
         feed(&mut s, ":me!m@h JOIN #rust");
         assert!(sent(&mut s).iter().all(|l| !l.starts_with("CHATHISTORY")));
+    }
+
+    #[test]
+    fn replies_and_reactions() {
+        let mut s = NetworkState::new(NetworkId(1), "me".into());
+        let reply = feed(
+            &mut s,
+            "@msgid=r1;+draft/reply=p1 :bob!b@h PRIVMSG #rust :agreed",
+        );
+        assert_eq!(first_line(&reply).reply_to.as_deref(), Some("p1"));
+
+        let ev = feed(
+            &mut s,
+            "@msgid=t1;+draft/reply=p1;+draft/react=👍 :bob!b@h TAGMSG #rust",
+        );
+        assert_eq!(
+            ev,
+            [CoreEvent::Reaction {
+                network: NetworkId(1),
+                buffer: "#rust".into(),
+                msgid: "p1".into(),
+                nick: "bob".into(),
+                emoji: "👍".into(),
+                remove: false,
+                own: false,
+                time: match &ev[0] {
+                    CoreEvent::Reaction { time, .. } => *time,
+                    _ => unreachable!(),
+                },
+            }]
+        );
+        // Taken back; in a private chat it belongs to the other person's buffer.
+        let ev = feed(
+            &mut s,
+            "@+draft/reply=p2;+draft/unreact=🎉 :bob!b@h TAGMSG me",
+        );
+        assert!(
+            matches!(&ev[..], [CoreEvent::Reaction { buffer, remove: true, own: false, .. }] if buffer == "bob")
+        );
+        // Our own (echoed) reaction to a private message goes in the target's buffer.
+        let ev = feed(
+            &mut s,
+            "@+draft/reply=p3;+draft/react=👀 :me!m@h TAGMSG bob",
+        );
+        assert!(
+            matches!(&ev[..], [CoreEvent::Reaction { buffer, own: true, .. }] if buffer == "bob")
+        );
+        // A repeat of an already seen msgid, or a TAGMSG that isn't a reaction, shows nothing.
+        assert!(
+            feed(
+                &mut s,
+                "@msgid=t1;+draft/reply=p1;+draft/react=👍 :bob!b@h TAGMSG #rust"
+            )
+            .is_empty()
+        );
+        assert!(feed(&mut s, "@+typing=active :bob!b@h TAGMSG #rust").is_empty());
+        assert!(
+            feed(&mut s, "@+draft/react=👍 :bob!b@h TAGMSG #rust").is_empty(),
+            "needs a message to react to"
+        );
+    }
+
+    #[test]
+    fn replies_and_reactions_need_client_tags() {
+        let features = |s: &NetworkState| match s.features() {
+            CoreEvent::Features {
+                replies, reactions, ..
+            } => (replies, reactions),
+            _ => unreachable!(),
+        };
+        let mut s = NetworkState::new(NetworkId(1), "me".into());
+        assert_eq!(features(&s), (false, false), "no message-tags");
+        let ev = s.handle(Event::CapsEnabled(vec!["message-tags".into()]));
+        assert!(ev.iter().any(|e| matches!(
+            e,
+            CoreEvent::Features {
+                replies: true,
+                reactions: true,
+                ..
+            }
+        )));
+        feed(
+            &mut s,
+            ":srv 005 me CLIENTTAGDENY=*,-draft/reply :are supported",
+        );
+        assert_eq!(features(&s), (true, false));
+        feed(
+            &mut s,
+            ":srv 005 me CLIENTTAGDENY=draft/react :are supported",
+        );
+        assert_eq!(features(&s), (true, false));
+        feed(&mut s, ":srv 005 me CLIENTTAGDENY=typing :are supported");
+        assert_eq!(features(&s), (true, true));
+        let end = feed(&mut s, ":srv 376 me :End of MOTD");
+        assert!(
+            end.iter().any(|e| matches!(e, CoreEvent::Features { .. })),
+            "announced after registering"
+        );
     }
 
     #[test]

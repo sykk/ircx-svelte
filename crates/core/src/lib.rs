@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub use chat_store::{BufferInfo, StoredMessage};
-use chat_store::{NewMessage, Store, StoreError};
+use chat_store::{NewMessage, NewReaction, Store, StoreError};
 pub use events::{CoreEvent, Line, LineKind, NetworkId, SERVER_BUFFER, Status, User};
 use irc_client::proto::casemap::CaseMapping;
 use irc_client::proto::{Message, format, split};
@@ -94,6 +94,10 @@ pub struct NetworkSnapshot {
     pub joined: Vec<String>,
     /// Watched nicks currently online (MONITOR).
     pub online: Vec<String>,
+    /// The connection lets us reply to messages (`+draft/reply`).
+    pub replies: bool,
+    /// The connection lets us react to messages (`+draft/react`).
+    pub reactions: bool,
 }
 
 struct Net {
@@ -106,6 +110,9 @@ struct Net {
     online: Vec<String>,
     /// The server syncs read markers (`draft/read-marker` enabled).
     read_markers: bool,
+    /// Replies and reactions get through (see `CoreEvent::Features`).
+    replies: bool,
+    reactions: bool,
     client: Option<Client>,
     /// Set while a connection task runs; cancelling stops reconnects.
     cancel: Option<CancellationToken>,
@@ -300,15 +307,18 @@ impl Core {
         let mut networks = Vec::new();
         for id in ids {
             let info = self.info(id).await?;
-            let (status, nick, server_name, joined, online) = self.with_net(id, |n| {
-                (
-                    n.status.clone(),
-                    n.nick.clone(),
-                    n.server_name.clone(),
-                    n.joined.clone(),
-                    n.online.clone(),
-                )
-            })?;
+            let (status, nick, server_name, joined, online, replies, reactions) =
+                self.with_net(id, |n| {
+                    (
+                        n.status.clone(),
+                        n.nick.clone(),
+                        n.server_name.clone(),
+                        n.joined.clone(),
+                        n.online.clone(),
+                        n.replies,
+                        n.reactions,
+                    )
+                })?;
             networks.push(NetworkSnapshot {
                 info,
                 status,
@@ -316,6 +326,8 @@ impl Core {
                 server_name,
                 joined,
                 online,
+                replies,
+                reactions,
             });
         }
         let store = self.inner.store.clone();
@@ -590,6 +602,8 @@ impl Core {
                     let _ = self.with_net(id, |n| {
                         n.client = None;
                         n.read_markers = false;
+                        n.replies = false;
+                        n.reactions = false;
                     });
                 }
                 Err(irc_client::Error::UntrustedCert {
@@ -734,6 +748,12 @@ impl Core {
                 n.status = status.clone();
             }
             CoreEvent::Nick { nick, .. } => n.nick = Some(nick.clone()),
+            CoreEvent::Features {
+                replies, reactions, ..
+            } => {
+                n.replies = *replies;
+                n.reactions = *reactions;
+            }
             CoreEvent::NetworkName { name, .. } => n.server_name = Some(name.clone()),
             CoreEvent::Joined { channel, .. } => {
                 let key = buffer_key(channel);
@@ -810,9 +830,31 @@ impl Core {
                 own: line.own,
                 highlight: line.highlight,
                 msgid: line.msgid.clone(),
+                reply_to: line.reply_to.clone(),
             };
             if let Err(e) = self.inner.store.insert(message) {
                 tracing::error!(error = %e, "couldn't store message");
+            }
+        }
+        if let CoreEvent::Reaction {
+            msgid,
+            nick,
+            emoji,
+            remove,
+            time,
+            ..
+        } = &event
+        {
+            let reaction = NewReaction {
+                network: id.0,
+                msgid: msgid.clone(),
+                nick: nick.clone(),
+                emoji: emoji.clone(),
+                time: *time,
+                remove: *remove,
+            };
+            if let Err(e) = self.inner.store.react(reaction) {
+                tracing::error!(error = %e, "couldn't store reaction");
             }
         }
         self.emit(event);
@@ -823,6 +865,18 @@ impl Core {
     /// Handles a line the user typed into `buffer` (a channel, a private
     /// buffer, or [`SERVER_BUFFER`]).
     pub fn input(&self, id: NetworkId, buffer: &str, text: &str) -> Result<()> {
+        self.input_reply(id, buffer, text, None)
+    }
+
+    /// Like [`Core::input`]; a plain message or `/me` replies to the message
+    /// with msgid `reply_to`, when the server lets replies through.
+    pub fn input_reply(
+        &self,
+        id: NetworkId,
+        buffer: &str,
+        text: &str,
+        reply_to: Option<&str>,
+    ) -> Result<()> {
         let action = input::parse(text)?;
         match action {
             Action::Connect => return self.connect(id),
@@ -867,12 +921,15 @@ impl Core {
             }
             _ => {}
         }
-        let (client, nick) = self.with_net(id, |n| {
+        let (client, nick, replies) = self.with_net(id, |n| {
             (
                 n.client.clone(),
                 n.nick.clone().unwrap_or_else(|| n.settings.nick.clone()),
+                n.replies,
             )
         })?;
+        // Without reply support the message still goes out, just unlinked.
+        let reply_to = reply_to.filter(|r| replies && !r.is_empty());
         let client = client.ok_or(CoreError::NotConnected)?;
         let target = || {
             if buffer == SERVER_BUFFER || buffer.is_empty() {
@@ -883,32 +940,48 @@ impl Core {
         };
         let send = |m: Message| client.send(m).map_err(|_| CoreError::NotConnected);
         // Sends text as one PRIVMSG/NOTICE per line, splitting long lines.
-        let say = |command: &str, target: &str, text: &str, wrap: (&str, &str)| -> Result<()> {
+        let say_tagged = |command: &str,
+                          target: &str,
+                          text: &str,
+                          wrap: (&str, &str),
+                          reply_to: Option<&str>|
+         -> Result<()> {
             let budget = split::text_budget(command, &nick, target)
                 .saturating_sub(wrap.0.len() + wrap.1.len());
             for line in text.lines().filter(|l| !l.is_empty()) {
                 for piece in split::split_text(line, budget) {
-                    send(Message::new(
+                    let mut m = Message::new(
                         command,
                         [target.to_owned(), format!("{}{piece}{}", wrap.0, wrap.1)],
-                    ))?;
+                    );
+                    if let Some(parent) = reply_to {
+                        m = m.with_tag("+draft/reply", Some(parent.to_owned()));
+                    }
+                    send(m)?;
                 }
             }
             Ok(())
+        };
+        let say = |command: &str, target: &str, text: &str, wrap: (&str, &str)| {
+            say_tagged(command, target, text, wrap, reply_to)
+        };
+        let say_plain = |command: &str, target: &str, text: &str| {
+            say_tagged(command, target, text, ("", ""), None)
         };
 
         match action {
             Action::Say(text) => say("PRIVMSG", &target()?, &text, ("", ""))?,
             Action::Me(text) => say("PRIVMSG", &target()?, &text, ("\x01ACTION ", "\x01"))?,
-            Action::Msg { target, text } => say("PRIVMSG", &target, &text, ("", ""))?,
-            Action::Notice { target, text } => say("NOTICE", &target, &text, ("", ""))?,
+            // Commands that name their own target never reply.
+            Action::Msg { target, text } => say_plain("PRIVMSG", &target, &text)?,
+            Action::Notice { target, text } => say_plain("NOTICE", &target, &text)?,
             Action::Query { target, text } => {
                 self.emit(CoreEvent::BufferOpened {
                     network: id,
                     buffer: target.clone(),
                 });
                 if let Some(text) = text {
-                    say("PRIVMSG", &target, &text, ("", ""))?;
+                    say_plain("PRIVMSG", &target, &text)?;
                 }
             }
             Action::Join { channel, key } => {
@@ -947,6 +1020,41 @@ impl Core {
             | Action::MonitorList => unreachable!("handled above"),
         }
         Ok(())
+    }
+
+    /// Reacts to the message with msgid `msgid` in `buffer` with an emoji,
+    /// or takes the reaction back. Shown once the server echoes it.
+    pub fn react(
+        &self,
+        id: NetworkId,
+        buffer: &str,
+        msgid: &str,
+        emoji: &str,
+        remove: bool,
+    ) -> Result<()> {
+        let (client, reactions) = self.with_net(id, |n| (n.client.clone(), n.reactions))?;
+        let client = client.ok_or(CoreError::NotConnected)?;
+        if !reactions {
+            return Err(CoreError::Invalid(
+                "this server doesn't support reactions".into(),
+            ));
+        }
+        if buffer == SERVER_BUFFER || msgid.is_empty() {
+            return Err(CoreError::NoTarget);
+        }
+        let emoji = emoji.trim();
+        if emoji.is_empty() || emoji.chars().count() > 32 {
+            return Err(CoreError::Invalid("a reaction is a short emoji".into()));
+        }
+        let tag = if remove {
+            "+draft/unreact"
+        } else {
+            "+draft/react"
+        };
+        let m = Message::new("TAGMSG", [buffer])
+            .with_tag("+draft/reply", Some(msgid.to_owned()))
+            .with_tag(tag, Some(emoji.to_owned()));
+        client.send(m).map_err(|_| CoreError::NotConnected)
     }
 
     /// Marks `buffer` read up to `time` (ms): saved, sent to the server so
@@ -1072,6 +1180,8 @@ impl Net {
             joined: Vec::new(),
             online: Vec::new(),
             read_markers: false,
+            replies: false,
+            reactions: false,
             client: None,
             cancel: None,
         }

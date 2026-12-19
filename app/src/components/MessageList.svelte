@@ -1,10 +1,48 @@
 <script>
   import { tick } from 'svelte';
-  import { loadHistory } from '../state.svelte.js';
-  import { nickColor } from '../lib/irc-format.js';
+  import { invoke } from '@tauri-apps/api/core';
+  import { app, loadHistory } from '../state.svelte.js';
+  import { fold, nickColor } from '../lib/irc-format.js';
   import RichText from './RichText.svelte';
 
-  let { networkId, buffer, onnick } = $props();
+  let { networkId, buffer, onnick, onreply } = $props();
+
+  const QUICK_REACTIONS = ['👍', '❤️', '😂', '🎉', '😮', '😢', '👀', '🙏'];
+  const net = $derived(app.networks[networkId]);
+  const isChatLine = (l) => l.kind === 'message' || l.kind === 'action' || l.kind === 'notice';
+  /** The line whose emoji picker is open (by uid). */
+  let picking = $state(null);
+
+  /** Reactions grouped by emoji: [{ emoji, nicks, mine }]. */
+  function grouped(reactions) {
+    const groups = new Map();
+    for (const r of reactions) {
+      const g = groups.get(r.emoji) ?? { emoji: r.emoji, nicks: [], mine: false };
+      g.nicks.push(r.nick);
+      if (net?.nick && fold(r.nick) === fold(net.nick)) g.mine = true;
+      groups.set(r.emoji, g);
+    }
+    return [...groups.values()];
+  }
+
+  async function react(line, emoji, remove = false) {
+    picking = null;
+    try {
+      await invoke('react', { network: networkId, buffer: buffer.name, msgid: line.msgid, emoji, remove });
+    } catch (e) {
+      console.warn('react failed', e);
+    }
+  }
+
+  const parentOf = (line) => (line.replyTo ? buffer.lines.findLast((l) => l.msgid === line.replyTo) : null);
+
+  function showParent(msgid) {
+    const el = scroller?.querySelector(`[data-msgid="${CSS.escape(msgid)}"]`);
+    if (!el) return;
+    el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    el.classList.add('flash');
+    setTimeout(() => el.classList.remove('flash'), 1200);
+  }
 
   let scroller = $state();
   let stickToBottom = true;
@@ -81,7 +119,19 @@
     {#if i === firstUnread}
       <div class="unread" role="separator" aria-label="New messages"><span>New messages</span></div>
     {/if}
-    <div class="line {line.kind}" class:own={line.own} class:highlight={line.highlight}>
+    {@const parent = parentOf(line)}
+    {#if line.replyTo && isChatLine(line)}
+      <button
+        class="reply-quote"
+        disabled={!parent}
+        title={parent ? 'Show the message this replies to' : 'Replying to an earlier message (scroll up to load it)'}
+        onclick={() => showParent(line.replyTo)}
+      >
+        ↪ {#if parent}<span style:color={nickColor(parent.nick)}>{parent.nick}</span>
+          <span class="quote-text">{parent.text}</span>{:else}an earlier message{/if}
+      </button>
+    {/if}
+    <div class="line {line.kind}" class:own={line.own} class:highlight={line.highlight} data-msgid={line.msgid}>
       <time title={new Date(line.time).toLocaleString()}>{time(line.time)}</time>
       {#if line.kind === 'message' || line.kind === 'notice'}
         <button class="nick" style:color={nickColor(line.nick)} onclick={() => onnick?.(line.nick)}>
@@ -96,7 +146,41 @@
       {:else}
         <span class="text"><RichText text={line.text} /></span>
       {/if}
+      {#if line.msgid && isChatLine(line) && (net?.replies || net?.reactions)}
+        <div class="actions" class:open={picking === line.uid}>
+          {#if net.reactions}
+            <button title="React" aria-label="React" onclick={() => (picking = picking === line.uid ? null : line.uid)}>☺</button>
+          {/if}
+          {#if net.replies}
+            <button title="Reply" aria-label="Reply" onclick={() => onreply?.(line)}>↩</button>
+          {/if}
+          {#if picking === line.uid}
+            <div class="picker" role="menu">
+              {#each QUICK_REACTIONS as emoji (emoji)}
+                <button role="menuitem" onclick={() => react(line, emoji)}>{emoji}</button>
+              {/each}
+            </div>
+          {/if}
+        </div>
+      {/if}
     </div>
+    {#if line.reactions?.length}
+      <div class="reactions">
+        {#each grouped(line.reactions) as g (g.emoji)}
+          <button
+            class="chip"
+            class:mine={g.mine}
+            title={g.nicks.join(', ')}
+            aria-label={`${g.emoji} ${g.nicks.length}: ${g.nicks.join(', ')}${g.mine ? ' (click to remove yours)' : ''}`}
+            aria-pressed={g.mine}
+            disabled={!net?.reactions}
+            onclick={() => react(line, g.emoji, g.mine)}
+          >
+            {g.emoji} <span>{g.nicks.length}</span>
+          </button>
+        {/each}
+      </div>
+    {/if}
   {/each}
   {#if !buffer.lines.length && !buffer.loadingHistory}
     <div class="empty">No messages yet.</div>
@@ -147,10 +231,118 @@
     border-top: 1px solid var(--border);
   }
   .line {
+    position: relative;
     display: flex;
     gap: 8px;
     padding: 2px 16px;
     line-height: 1.45;
+  }
+  .line:global(.flash) {
+    background: var(--highlight-bg);
+    transition: background 0.3s;
+  }
+  .actions {
+    position: absolute;
+    right: 12px;
+    top: -10px;
+    display: none;
+    gap: 2px;
+    padding: 2px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    z-index: 1;
+  }
+  .line:hover .actions,
+  .actions.open {
+    display: flex;
+  }
+  .actions button,
+  .picker button {
+    background: none;
+    border: 0;
+    border-radius: 4px;
+    padding: 2px 6px;
+    cursor: pointer;
+    color: var(--fg-muted);
+    font: inherit;
+  }
+  .actions button:hover,
+  .picker button:hover {
+    background: var(--bg-hover, var(--border));
+    color: var(--fg);
+  }
+  .picker {
+    position: absolute;
+    right: 0;
+    top: 100%;
+    margin-top: 4px;
+    display: flex;
+    padding: 4px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    box-shadow: var(--shadow-overlay);
+  }
+  .picker button {
+    font-size: 16px;
+  }
+  .reply-quote {
+    display: flex;
+    gap: 6px;
+    max-width: 100%;
+    margin: 6px 16px 0 60px;
+    padding: 0;
+    background: none;
+    border: 0;
+    color: var(--fg-faint);
+    font: inherit;
+    font-size: 12px;
+    text-align: left;
+    cursor: pointer;
+    white-space: nowrap;
+    overflow: hidden;
+  }
+  .reply-quote:disabled {
+    cursor: default;
+  }
+  .reply-quote span {
+    font-weight: 600;
+  }
+  .reply-quote .quote-text {
+    font-weight: normal;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .reactions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin: 2px 16px 4px 60px;
+  }
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 1px 8px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--bg-elevated);
+    color: var(--fg);
+    font: inherit;
+    font-size: 13px;
+    cursor: pointer;
+  }
+  .chip span {
+    font-size: 11px;
+    color: var(--fg-muted);
+  }
+  .chip.mine {
+    border-color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 15%, transparent);
+  }
+  .chip:disabled {
+    cursor: default;
   }
   .line:hover {
     background: var(--bg-elevated);
