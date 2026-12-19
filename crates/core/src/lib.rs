@@ -64,6 +64,8 @@ pub type Result<T> = std::result::Result<T, CoreError>;
 const EVENT_BUFFER: usize = 8192;
 /// Longest wait between reconnect attempts.
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
+/// Most older messages asked for at once (servers cap it too, often at 100+).
+const OLDER_MAX: usize = 100;
 /// Buffer keys in the database are folded with RFC 1459 rules everywhere, so
 /// they don't depend on a server's CASEMAPPING being known yet.
 const STORE_CASEMAP: CaseMapping = CaseMapping::Rfc1459;
@@ -160,6 +162,10 @@ struct Net {
     online: Vec<String>,
     /// The server syncs read markers (`draft/read-marker` enabled).
     read_markers: bool,
+    /// The server offers chat history (`chathistory`).
+    chathistory: bool,
+    /// Requests for older history awaiting their batch: buffer key → limit.
+    older: HashMap<String, usize>,
     /// Replies and reactions get through (see `CoreEvent::Features`).
     replies: bool,
     reactions: bool,
@@ -668,15 +674,17 @@ impl Core {
                         match &event {
                             Event::Registered { .. } => attempt = 0,
                             Event::StsUpgrade { port } => sts_port = Some(*port),
-                            Event::CapsEnabled(caps)
-                                if caps.iter().any(|c| c == "draft/read-marker") =>
-                            {
-                                let _ = self.with_net(id, |n| n.read_markers = true);
-                            }
-                            Event::CapsDisabled(caps)
-                                if caps.iter().any(|c| c == "draft/read-marker") =>
-                            {
-                                let _ = self.with_net(id, |n| n.read_markers = false);
+                            Event::CapsEnabled(caps) | Event::CapsDisabled(caps) => {
+                                let on = matches!(event, Event::CapsEnabled(_));
+                                let has = |name: &str| caps.iter().any(|c| c == name);
+                                let _ = self.with_net(id, |n| {
+                                    if has("draft/read-marker") {
+                                        n.read_markers = on;
+                                    }
+                                    if has("chathistory") || has("draft/chathistory") {
+                                        n.chathistory = on;
+                                    }
+                                });
                             }
                             _ => {}
                         }
@@ -686,12 +694,23 @@ impl Core {
                         for update in state.take_bouncer_updates() {
                             self.apply_bouncer(id, update).await;
                         }
+                        for (target, count) in state.take_history_ends() {
+                            self.older_history_ended(id, &target, count, true);
+                        }
                         for m in state.take_outgoing() {
                             let _ = client.send(m);
                         }
                     }
+                    // Older history still on its way won't come now.
+                    let waiting: Vec<String> = self
+                        .with_net(id, |n| n.older.keys().cloned().collect())
+                        .unwrap_or_default();
+                    for buffer in waiting {
+                        self.older_history_ended(id, &buffer, 0, false);
+                    }
                     let _ = self.with_net(id, |n| {
                         n.client = None;
+                        n.chathistory = false;
                         n.read_markers = false;
                         n.replies = false;
                         n.reactions = false;
@@ -1341,6 +1360,52 @@ impl Core {
 
     // ---- history ----
 
+    /// Asks the server for up to `limit` messages in `buffer` older than the
+    /// oldest one shown (its msgid, or its time if it has none). They arrive
+    /// as `Line`s, then [`CoreEvent::OlderHistory`]. Returns false when the
+    /// server keeps no history, so there's nothing more to ask for.
+    pub fn fetch_older(
+        &self,
+        id: NetworkId,
+        buffer: &str,
+        msgid: Option<&str>,
+        time: Option<i64>,
+        limit: usize,
+    ) -> Result<bool> {
+        if buffer == SERVER_BUFFER {
+            return Ok(false);
+        }
+        let limit = limit.clamp(1, OLDER_MAX);
+        let (client, chathistory) = self.with_net(id, |n| (n.client.clone(), n.chathistory))?;
+        let client = client.ok_or(CoreError::NotConnected)?;
+        if !chathistory {
+            return Ok(false);
+        }
+        let key = buffer_key(buffer);
+        let already = self.with_net(id, |n| n.older.insert(key, limit).is_some())?;
+        if !already {
+            client
+                .send(network::older_request(buffer, msgid, time, limit))
+                .map_err(|_| CoreError::NotConnected)?;
+        }
+        Ok(true)
+    }
+
+    /// A history batch (or failure) for `buffer` ended: if we asked for older
+    /// messages there, say how it went.
+    fn older_history_ended(&self, id: NetworkId, buffer: &str, count: usize, answered: bool) {
+        let Ok(Some(limit)) = self.with_net(id, |n| n.older.remove(&buffer_key(buffer))) else {
+            return;
+        };
+        self.emit(CoreEvent::OlderHistory {
+            network: id,
+            buffer: buffer.to_owned(),
+            count,
+            // Unanswered (disconnected): maybe later.
+            more: !answered || count >= limit,
+        });
+    }
+
     /// Up to `limit` messages in a buffer older than `before` (ms), oldest first.
     pub async fn backlog(
         &self,
@@ -1387,6 +1452,8 @@ impl Net {
             joined: Vec::new(),
             online: Vec::new(),
             read_markers: false,
+            chathistory: false,
+            older: HashMap::new(),
             replies: false,
             reactions: false,
             typing: false,

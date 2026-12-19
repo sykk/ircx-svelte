@@ -1011,3 +1011,153 @@ async fn multiline_messages_arrive_whole() {
         core.disconnect(n, None).unwrap();
     }
 }
+
+#[tokio::test]
+#[ignore = "needs a local Ergo server without fakelag (scripts/ergo.sh)"]
+async fn older_history_is_fetched_when_scrolling_back() {
+    let id = unique();
+    let chan = format!("#older-{id}");
+
+    // Bob says 60 things before Alice ever joins.
+    let bob_core = Core::in_memory();
+    let mut bob_events = bob_core.subscribe();
+    let bob = connect(&bob_core, &format!("obob{id}"), &[&chan], None).await;
+    wait_for(
+        &mut bob_events,
+        "bob joined",
+        |e| matches!(e, CoreEvent::Joined { network, .. } if *network == bob),
+    )
+    .await;
+    for i in 1..=60 {
+        bob_core.input(bob, &chan, &format!("old {i}")).unwrap();
+    }
+    wait_for(
+        &mut bob_events,
+        "the last one",
+        |e| matches!(e, CoreEvent::Line(l) if l.text == "old 60"),
+    )
+    .await;
+
+    // Joining fetches only the latest 50 (counting events such as our own
+    // join): not all 60.
+    let core = Core::in_memory();
+    let mut events = core.subscribe();
+    let alice = connect(&core, &format!("oalice{id}"), &[&chan], None).await;
+    let mut oldest: Option<chat_core::Line> = None;
+    loop {
+        let ev = wait_for(
+            &mut events,
+            "the latest history",
+            |e| matches!(e, CoreEvent::Line(l) if l.network == alice && l.text.starts_with("old ")),
+        )
+        .await;
+        let CoreEvent::Line(l) = ev else {
+            unreachable!()
+        };
+        assert!(l.history && l.msgid.is_some());
+        let done = l.text == "old 60";
+        if oldest.is_none() {
+            oldest = Some(l);
+        }
+        if done {
+            break;
+        }
+    }
+    let oldest = oldest.unwrap();
+    let first: usize = oldest.text["old ".len()..].parse().unwrap();
+    assert!(first > 1, "joining shouldn't fetch everything");
+
+    // Scrolling back: the ones before it, then the end.
+    assert!(
+        core.fetch_older(
+            alice,
+            &chan,
+            oldest.msgid.as_deref(),
+            Some(oldest.time),
+            100
+        )
+        .unwrap()
+    );
+    let mut got = Vec::new();
+    let (count, more) = loop {
+        match wait_for(&mut events, "older messages", |e| {
+            matches!(e, CoreEvent::Line(l) if l.network == alice && l.buffer == chan)
+                || matches!(e, CoreEvent::OlderHistory { network, .. } if *network == alice)
+        })
+        .await
+        {
+            CoreEvent::Line(l) => {
+                assert!(l.history, "older lines are history: {}", l.text);
+                got.push(l.text);
+            }
+            CoreEvent::OlderHistory {
+                buffer,
+                count,
+                more,
+                ..
+            } => {
+                assert_eq!(buffer.to_lowercase(), chan.to_lowercase());
+                break (count, more);
+            }
+            _ => unreachable!(),
+        }
+    };
+    let older: Vec<String> = got.into_iter().filter(|t| t.starts_with("old ")).collect();
+    let want: Vec<String> = (1..first).map(|i| format!("old {i}")).collect();
+    assert_eq!(older, want, "the ones before, oldest first");
+    assert!(
+        count >= want.len() && !more,
+        "fewer than asked: the end ({count}, {more})"
+    );
+
+    // They're stored like any other history.
+    let stored = core.backlog(alice, &chan, None, 200).await.unwrap();
+    let texts: Vec<&str> = stored
+        .iter()
+        .map(|m| m.text.as_str())
+        .filter(|t| t.starts_with("old "))
+        .collect();
+    // (Sent in one burst, many share a millisecond, so their stored order
+    // can't be checked.)
+    let mut texts = texts;
+    texts.sort();
+    texts.dedup();
+    assert_eq!(texts.len(), 60, "each stored once");
+
+    // Asking twice at once sends one request.
+    let first = stored.iter().find(|m| m.text == "old 1").unwrap();
+    assert!(
+        core.fetch_older(alice, &chan, first.msgid.as_deref(), Some(first.time), 100)
+            .unwrap()
+    );
+    assert!(
+        core.fetch_older(alice, &chan, first.msgid.as_deref(), Some(first.time), 100)
+            .unwrap()
+    );
+    let end = wait_for(
+        &mut events,
+        "the end",
+        |e| matches!(e, CoreEvent::OlderHistory { network, .. } if *network == alice),
+    )
+    .await;
+    assert!(matches!(end, CoreEvent::OlderHistory { more: false, .. }));
+    let again = tokio::time::timeout(std::time::Duration::from_millis(500), async {
+        loop {
+            if let Ok(CoreEvent::OlderHistory { .. }) = events.recv().await {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(again.is_err(), "a second answer means a second request");
+
+    // The server buffer has no history to fetch.
+    assert!(
+        !core
+            .fetch_older(alice, SERVER_BUFFER, None, None, 100)
+            .unwrap()
+    );
+
+    core.shutdown().await;
+    bob_core.shutdown().await;
+}

@@ -10,10 +10,11 @@ jobs:
         # 6697 is TLS with a self-signed certificate (pinning and CertFP tests).
         ports: ["6667:6667", "6697:6697"]
         # Same settings as scripts/ergo.sh: allow deleting your own messages,
-        # no per-IP connection limits.
+        # no per-IP connection limits, no fakelag.
         env:
           ERGO__HISTORY__RETENTION__ALLOW_INDIVIDUAL_DELETE: "true"
           ERGO__SERVER__IP_LIMITS: "{count: false, throttle: false}"
+          ERGO__FAKELAG__ENABLED: "false"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
