@@ -115,6 +115,15 @@ pub enum CoreEvent {
         /// The server's explanation.
         reason: String,
     },
+    /// The server answered a request for older messages
+    /// ([`crate::Core::fetch_older`]); they arrived just before as `Line`s.
+    /// `more` is false once the server has nothing older.
+    OlderHistory {
+        network: NetworkId,
+        buffer: String,
+        count: usize,
+        more: bool,
+    },
     /// Someone's typing state in a buffer changed (IRCv3 `+typing`).
     /// The UI expires `Active` after 6s and `Paused` after 30s on its own.
     Typing {

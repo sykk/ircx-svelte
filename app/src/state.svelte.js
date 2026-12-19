@@ -7,6 +7,9 @@ import { fold } from './lib/irc-format.js';
 export const SERVER_BUFFER = '*server*';
 const MAX_LINES = 3000;
 const PAGE = 200;
+/** Older messages to ask the server for at once, and how long to wait. */
+const SERVER_PAGE = 100;
+const SERVER_WAIT_MS = 15_000;
 
 export const app = $state({
   /** id -> network */
@@ -97,6 +100,8 @@ export function ensureBuffer(networkId, name) {
       historyLoaded: name === SERVER_BUFFER, // the server buffer isn't stored
       noMoreHistory: name === SERVER_BUFFER,
       loadingHistory: false,
+      /** Everything stored locally is shown; older comes from the server. */
+      localDone: name === SERVER_BUFFER,
       /** Who's typing here: nick -> 'active' | 'paused'. */
       typing: {},
     };
@@ -152,7 +157,8 @@ export function select(networkId, name) {
   b.markerAt = b.readTime;
   b.unread = 0;
   b.highlight = false;
-  if (!b.historyLoaded) loadHistory(networkId, b).then(() => markRead(networkId, b));
+  // Opening shows what's stored; joining already asked the server for news.
+  if (!b.historyLoaded) loadHistory(networkId, b, { server: false }).then(() => markRead(networkId, b));
   else markRead(networkId, b);
 }
 
@@ -226,25 +232,60 @@ function applyReaction(line, nick, emoji, remove) {
   else if (!line.reactions.some(same)) line.reactions = [...line.reactions, { nick, emoji }];
 }
 
-/** Loads a page of older history into a buffer. */
-export async function loadHistory(networkId, b) {
+/** Requests for older server history in flight: "network/buffer key" ->
+ *  { resolve, boundary: uid of the oldest line shown when it was sent }. */
+const olderWaiting = new Map();
+const olderKey = (networkId, name) => `${networkId}/${fold(name)}`;
+
+/** Loads a page of older history into a buffer: from the local store, then,
+ *  once that runs out, from the server (IRCv3 chathistory). Resolves with how
+ *  many lines were added, once they're in. */
+export async function loadHistory(networkId, b, { server = true } = {}) {
   if (b.loadingHistory || b.noMoreHistory) return 0;
   b.loadingHistory = true;
   try {
-    // Ask for messages older than the oldest one shown (live lines are stored
-    // too, so this never duplicates).
-    const before = b.lines.length ? b.lines[0].time : null;
-    const rows = await invoke('backlog', { network: networkId, buffer: b.name, before, limit: PAGE });
-    if (rows.length) b.lines.unshift(...rows.map(toLine));
-    if (rows.length < PAGE) b.noMoreHistory = true;
-    b.historyLoaded = true;
-    return rows.length;
+    if (!b.localDone) {
+      // Older than the oldest one shown (live lines are stored too, so this
+      // never duplicates).
+      const before = b.lines.length ? b.lines[0].time : null;
+      const rows = await invoke('backlog', { network: networkId, buffer: b.name, before, limit: PAGE });
+      if (rows.length) b.lines.unshift(...rows.map(toLine));
+      if (rows.length < PAGE) b.localDone = true;
+      b.historyLoaded = true;
+      if (rows.length || !server) return rows.length;
+    }
+    return server ? await fetchOlder(networkId, b) : 0;
   } catch (e) {
     localLine(networkId, b.name, `Couldn't load history: ${e}`);
     return 0;
   } finally {
     b.loadingHistory = false;
   }
+}
+
+/** Asks the server for messages older than the oldest shown. */
+async function fetchOlder(networkId, b) {
+  const n = app.networks[networkId];
+  if (n?.status.state !== 'connected') return 0; // maybe once connected
+  const anchor = b.lines.find((l) => l.msgid);
+  const asked = await invoke('fetch_older', {
+    network: networkId,
+    buffer: b.name,
+    msgid: anchor?.msgid ?? null,
+    time: b.lines[0]?.time ?? null,
+    limit: SERVER_PAGE,
+  }).catch(() => null); // disconnected meanwhile: try again later
+  if (asked === false) b.noMoreHistory = true; // the server keeps no history
+  if (!asked) return 0;
+  const shown = b.lines.length;
+  const key = olderKey(networkId, b.name);
+  const result = await new Promise((resolve) => {
+    olderWaiting.set(key, { resolve, boundary: b.lines[0]?.uid ?? null });
+    setTimeout(() => resolve({ more: true }), SERVER_WAIT_MS);
+  });
+  olderWaiting.delete(key);
+  if (!result.more) b.noMoreHistory = true;
+  return b.lines.length - shown;
 }
 
 /** Shows a client-side message (such as an input error) in a buffer. */
@@ -257,10 +298,19 @@ function pushLine(b, line) {
   // Chat history can arrive after newer lines (our own join, say): keep time order.
   let i = b.lines.length;
   while (i > 0 && b.lines[i - 1].time > line.time) i--;
+  // Fetched older history goes before what was shown, even lines from the
+  // same millisecond.
+  const waiting = olderWaiting.get(olderKey(line.network, b.name));
+  if (waiting && line.history && waiting.boundary != null) {
+    const at = b.lines.findIndex((l) => l.uid === waiting.boundary);
+    if (at >= 0 && i > at) i = at;
+  }
   b.lines.splice(i, 0, toLine(line));
-  if (b.lines.length > MAX_LINES) {
+  // Trim the oldest, unless older lines are being added on purpose.
+  if (b.lines.length > MAX_LINES && !waiting) {
     b.lines.splice(0, b.lines.length - MAX_LINES);
     b.noMoreHistory = false; // trimmed lines can be loaded again
+    b.localDone = false;
   }
 }
 
@@ -421,14 +471,21 @@ export function applyEvent(ev) {
       if (b) b.topic = ev.topic;
       break;
     }
+    case 'olderHistory': {
+      olderWaiting.get(olderKey(ev.network, ev.buffer))?.resolve(ev);
+      break;
+    }
     case 'line': {
       const b = ensureBuffer(ev.network, ev.buffer);
       if (!b) return;
       pushLine(b, ev);
       // Whoever just spoke has stopped typing.
       if (ev.nick && !ev.history && isChat(ev)) setTyping(ev.network, b, ev.nick, 'done');
+      const older = ev.history && olderWaiting.has(olderKey(ev.network, b.name));
       const seen = isCurrent(ev.network, ev.buffer) && windowFocused();
-      if (seen) markRead(ev.network, b);
+      if (older) {
+        // Scrolled-back history: nothing new to read.
+      } else if (seen) markRead(ev.network, b);
       else if (isChat(ev) && !ev.own && ev.time > (b.readTime ?? 0)) {
         b.unread += 1;
         if (ev.highlight) b.highlight = true;

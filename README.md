@@ -9,7 +9,8 @@ PLAIN, client certificates (CertFP), trusting self-signed server certificates by
 fingerprint, IRC colors and links, highlight words, notifications and a tray icon.
 
 **Phase 2:** chat history: messages sent while you were away are fetched
-when you reconnect or join (IRCv3 `chathistory`), without repeats or notifications. Read markers:
+when you reconnect or join (IRCv3 `chathistory`), without repeats or notifications, and
+scrolling up past what's stored fetches older messages from the server. Read markers:
 a "New messages" line shows where you left off, unread counts survive restarts, and reading
 on one client marks it read on your others (IRCv3 `draft/read-marker`). Replies and reactions:
 hover a message to reply to it (shown with a quote of what it answers) or react with an emoji;
@@ -51,7 +52,8 @@ scripts/ergo.sh
 ```
 
 It turns on message deletion, which Ergo leaves off by default, and turns off its per-IP
-connection limits (every connection comes from the same Docker address); run it again after
+connection limits (every connection comes from the same Docker address) and fakelag (so
+tests can send many messages quickly); run it again after
 updating to pick up new settings (accounts and history are kept in the `ircx-ergo-data` volume).
 
 A soju bouncer in front of it, on 127.0.0.1:6668 (builds soju from source the first time):
@@ -108,7 +110,6 @@ openssl req -x509 -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 
 
 ## What's next
 
-Older server history when scrolling past what's stored locally (Phase 2 leftover), then
 Phase 3: plugins.
 Also from ircx-old: per-conversation notification levels, away after idle, Appearance
 settings (themes).

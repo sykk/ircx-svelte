@@ -10,10 +10,12 @@ IMAGE=ghcr.io/ergochat/ergo:stable
 # Settings beyond Ergo's defaults, as environment overrides:
 #   message deletion (draft/message-redaction) for your own messages;
 #   no per-IP connection limits: every test connection (and soju's, from
-#   scripts/soju.sh) comes from the same Docker address.
+#   scripts/soju.sh) comes from the same Docker address;
+#   no fakelag, so tests can send many messages quickly.
 SETTINGS=(
   -e ERGO__HISTORY__RETENTION__ALLOW_INDIVIDUAL_DELETE=true
   -e 'ERGO__SERVER__IP_LIMITS={count: false, throttle: false}'
+  -e ERGO__FAKELAG__ENABLED=false
 )
 
 if [[ "${1:-}" == "stop" ]]; then

@@ -69,6 +69,8 @@ pub(crate) struct NetworkState {
     welcomed: bool,
     /// What the bouncer said about its networks, for the core to apply.
     bouncer_updates: Vec<BouncerUpdate>,
+    /// Chat history batches that ended: (target, messages in it).
+    history_ends: Vec<(String, usize)>,
 }
 
 /// An open BATCH. Multiline batches collect their messages until they close.
@@ -78,6 +80,37 @@ struct Batch {
     /// The opening BATCH message (its tags carry msgid, time, reply…).
     open: Message,
     lines: Vec<Message>,
+    /// Messages a chat history batch carried.
+    count: usize,
+}
+
+fn is_history_batch(kind: &str) -> bool {
+    kind == "chathistory" || kind == "draft/chathistory"
+}
+
+/// `CHATHISTORY BEFORE` for `limit` messages older than an anchor (a msgid
+/// when known, else a time), or the latest ones when there's no anchor.
+pub(crate) fn older_request(
+    target: &str,
+    msgid: Option<&str>,
+    time: Option<i64>,
+    limit: usize,
+) -> Message {
+    let anchor = match (msgid, time) {
+        (Some(id), _) => Some(format!("msgid={id}")),
+        (None, Some(t)) => Some(format!("timestamp={}", iso_time(t))),
+        (None, None) => None,
+    };
+    let params = match anchor {
+        Some(a) => ["BEFORE".to_owned(), target.to_owned(), a, limit.to_string()],
+        None => [
+            "LATEST".to_owned(),
+            target.to_owned(),
+            "*".to_owned(),
+            limit.to_string(),
+        ],
+    };
+    Message::new("CHATHISTORY", params)
 }
 
 /// The batch type of a bouncer's network list.
@@ -128,6 +161,7 @@ impl NetworkState {
             bouncer_notify: false,
             welcomed: false,
             bouncer_updates: Vec::new(),
+            history_ends: Vec::new(),
         }
     }
 
@@ -219,6 +253,11 @@ impl NetworkState {
     }
 
     /// Messages the state wants sent to the server.
+    /// Chat history batches that ended since last asked: (target, count).
+    pub(crate) fn take_history_ends(&mut self) -> Vec<(String, usize)> {
+        std::mem::take(&mut self.history_ends)
+    }
+
     pub(crate) fn take_bouncer_updates(&mut self) -> Vec<BouncerUpdate> {
         std::mem::take(&mut self.bouncer_updates)
     }
@@ -434,11 +473,15 @@ impl NetworkState {
             }
             return; // replies to our own requests say nothing new
         }
-        self.replaying = msg
+        let history_batch = msg
             .tags
             .get("batch")
-            .and_then(|r| self.batches.get(r))
-            .is_some_and(|b| b.kind == "chathistory" || b.kind == "draft/chathistory");
+            .and_then(|r| self.batches.get_mut(r))
+            .filter(|b| is_history_batch(&b.kind));
+        self.replaying = history_batch.is_some();
+        if let Some(b) = history_batch {
+            b.count += 1; // counts repeats too: fewer than asked means the end
+        }
         let is_chat = matches!(
             msg.command.as_str(),
             "PRIVMSG" | "NOTICE" | "TAGMSG" | "REDACT"
@@ -457,6 +500,14 @@ impl NetworkState {
         }
         let from = msg.nick().unwrap_or("").to_owned();
         let p = |i: usize| msg.param(i);
+        // FAIL CHATHISTORY <code> <subcommand> <target> …: nothing's coming
+        // (shown like any other FAIL below).
+        if msg.command == "FAIL"
+            && p(0) == Some("CHATHISTORY")
+            && let Some(target) = p(3)
+        {
+            self.history_ends.push((target.to_owned(), 0));
+        }
 
         match msg.command.as_str() {
             "PRIVMSG" | "NOTICE" => self.on_privmsg(&msg, &from, out),
@@ -882,6 +933,7 @@ impl NetworkState {
                     kind,
                     open: msg.clone(),
                     lines: Vec::new(),
+                    count: 0,
                 },
             );
             return;
@@ -890,6 +942,12 @@ impl NetworkState {
         let Some(batch) = self.batches.remove(r) else {
             return;
         };
+        if is_history_batch(&batch.kind) {
+            if let Some(target) = batch.open.param(2) {
+                self.history_ends.push((target.to_owned(), batch.count));
+            }
+            return;
+        }
         if batch.kind == BOUNCER_BATCH {
             let networks = batch
                 .lines
@@ -1941,6 +1999,50 @@ mod tests {
         // Our own quit has no msgid and our clock's time; it mustn't become the anchor.
         feed(&mut s, ":me!m@h QUIT :bye");
         assert_eq!(s.resume["#rust"].msgid.as_deref(), Some("m9"));
+    }
+
+    #[test]
+    fn older_history_requests_and_their_end() {
+        assert_eq!(
+            older_request("#rust", Some("m9"), Some(1), 100).to_string(),
+            "CHATHISTORY BEFORE #rust msgid=m9 100"
+        );
+        assert_eq!(
+            older_request("#rust", None, Some(0), 50).to_string(),
+            "CHATHISTORY BEFORE #rust timestamp=1970-01-01T00:00:00.000Z 50"
+        );
+        assert_eq!(
+            older_request("bob", None, None, 50).to_string(),
+            "CHATHISTORY LATEST bob * 50"
+        );
+
+        let mut s = with_chathistory(&[], &[]);
+        feed(&mut s, ":srv BATCH +h1 chathistory #rust");
+        feed(&mut s, "@batch=h1;msgid=o1 :alice!a@h PRIVMSG #rust :one");
+        feed(&mut s, "@batch=h1;msgid=o1 :alice!a@h PRIVMSG #rust :one"); // a repeat still counts
+        feed(&mut s, "@batch=h1 :dave!d@h JOIN #rust"); // so do events
+        // A multiline message inside counts once.
+        feed(&mut s, "@batch=h1;msgid=ml BATCH +ml draft/multiline #rust");
+        feed(&mut s, "@batch=ml :alice!a@h PRIVMSG #rust :a");
+        feed(&mut s, "@batch=ml :alice!a@h PRIVMSG #rust :b");
+        feed(&mut s, ":srv BATCH -ml");
+        assert!(s.take_history_ends().is_empty(), "not until it ends");
+        feed(&mut s, ":srv BATCH -h1");
+        feed(&mut s, ":srv BATCH +h2 chathistory bob");
+        feed(&mut s, ":srv BATCH -h2");
+        let ev = feed(
+            &mut s,
+            ":srv FAIL CHATHISTORY INVALID_TARGET BEFORE #nope :No such channel",
+        );
+        assert_eq!(lines(&ev).len(), 1, "the failure is still shown");
+        assert_eq!(
+            s.take_history_ends(),
+            [
+                ("#rust".to_owned(), 4),
+                ("bob".to_owned(), 0),
+                ("#nope".to_owned(), 0)
+            ]
+        );
     }
 
     #[test]

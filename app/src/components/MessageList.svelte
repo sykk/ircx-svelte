@@ -1,5 +1,5 @@
 <script>
-  import { tick } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { app, loadHistory } from '../state.svelte.js';
   import { fold, nickColor } from '../lib/irc-format.js';
@@ -96,6 +96,19 @@
   $effect(() => {
     buffer.lines.length;
     if (stickToBottom) tick().then(scrollToBottom);
+  });
+
+  // Too few lines to scroll means no scroll to load older ones: load now.
+  // (Only lines and the end of history are tracked, so a load that adds
+  // nothing, say while disconnected, doesn't run again.)
+  $effect(() => {
+    buffer.lines.length;
+    buffer.noMoreHistory;
+    untrack(() =>
+      tick().then(() => {
+        if (scroller && scroller.scrollHeight <= scroller.clientHeight && buffer.historyLoaded) onScroll();
+      }),
+    );
   });
 
   function scrollToBottom() {
@@ -232,6 +245,8 @@
   .lines {
     flex: 1;
     overflow-y: auto;
+    /* Older lines are added above: we keep the view in place ourselves. */
+    overflow-anchor: none;
     padding: 8px 0;
     min-height: 0;
   }

@@ -82,6 +82,26 @@ async fn redact(
         .map_err(err)
 }
 
+/// Asks the server for messages older than the oldest one shown.
+#[tauri::command]
+async fn fetch_older(
+    core: State<'_, Core>,
+    network: NetworkId,
+    buffer: String,
+    msgid: Option<String>,
+    time: Option<i64>,
+    limit: Option<usize>,
+) -> CmdResult<bool> {
+    core.fetch_older(
+        network,
+        &buffer,
+        msgid.as_deref(),
+        time,
+        limit.unwrap_or(100),
+    )
+    .map_err(err)
+}
+
 /// Adds a network to a soju bouncer account.
 #[tauri::command]
 async fn bouncer_add(
@@ -422,6 +442,7 @@ fn main() {
             send_input,
             close_buffer,
             backlog,
+            fetch_older,
             search,
             trust_certificate,
             mark_read,
